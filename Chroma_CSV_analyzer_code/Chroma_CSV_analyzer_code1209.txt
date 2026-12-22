@@ -1,0 +1,1990 @@
+  
+import csv  
+import os  
+import re  
+import threading  
+import tkinter as tk  
+from tkinter import filedialog, messagebox, ttk, simpledialog  
+  
+from openpyxl import Workbook  
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side  
+from openpyxl.formatting.rule import FormulaRule  
+  
+import matplotlib  
+matplotlib.use("TkAgg")  
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg  
+from matplotlib.backends.backend_pdf import PdfPages  
+from matplotlib.figure import Figure  
+import matplotlib.pyplot as plt  
+import numpy as np  
+  
+plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']  
+plt.rcParams['axes.unicode_minus'] = False  
+  
+UNIT_SYMBOLS = {'v', 'mv', 'uv', 'kv', 'a', 'ma', 'ua', 'na', 'pa', 'ohm', 'kohm', 'mohm', 'hz', 'khz', 'mhz', 'ghz', 's', 'ms', 'us', 'ns', 'ps', 'f', 'pf', 'nf', 'uf', 'c', 'deg', '%'}  
+UNIT_MULTIPLIER = {  
+    'v': 1.0, 'mv': 1e-3, 'uv': 1e-6, 'kv': 1e3,  
+    'a': 1.0, 'ma': 1e-3, 'ua': 1e-6, 'na': 1e-9, 'pa': 1e-12,  
+    'ohm': 1.0, 'kohm': 1e3, 'mohm': 1e6,  
+    'hz': 1.0, 'khz': 1e3, 'mhz': 1e6, 'ghz': 1e9,  
+    's': 1.0, 'ms': 1e-3, 'us': 1e-6, 'ns': 1e-9, 'ps': 1e-12,  
+    'f': 1.0, 'pf': 1e-12, 'nf': 1e-9, 'uf': 1e-6  
+}  
+  
+# ================= 辅助 UI 控件 =================  
+class ToolTip:  
+    def __init__(self, widget, text):  
+        self.widget, self.text, self.tipwindow = widget, text, None  
+        widget.bind("<Enter>", self.show_tip)  
+        widget.bind("<Leave>", self.hide_tip)  
+    def show_tip(self, event=None):  
+        if self.tipwindow or not self.text: return  
+        x, y, cx, cy = self.widget.bbox("insert")  
+        x, y = x + self.widget.winfo_rootx() + 20, y + cy + self.widget.winfo_rooty() + 20  
+        self.tipwindow = tw = tk.Toplevel(self.widget)  
+        tw.wm_overrideredirect(True)  
+        tw.wm_geometry(f"+{x}+{y}")  
+        tk.Label(tw, text=self.text, justify=tk.LEFT, background="#FFFFE0", relief=tk.SOLID, borderwidth=1, font=("Microsoft YaHei UI", 9)).pack(ipadx=4, ipady=2)  
+    def hide_tip(self, event=None):  
+        tw = self.tipwindow  
+        self.tipwindow = None  
+        if tw: tw.destroy()  
+  
+class CopyableMessageBox(tk.Toplevel):  
+    def __init__(self, parent, title, message):  
+        super().__init__(parent)  
+        self.title(title)  
+        self.geometry("700x450")  
+        self.transient(parent)  
+        self.grab_set()  
+        frm = ttk.Frame(self, padding=10)  
+        frm.pack(fill=tk.BOTH, expand=True)  
+        ttk.Label(frm, text="检测到异常，请核对：", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 10))  
+        text_frame = ttk.Frame(frm)  
+        text_frame.pack(fill=tk.BOTH, expand=True)  
+        self.text_widget = tk.Text(text_frame, wrap="none", font=("Consolas", 10))  
+        scroll_y = ttk.Scrollbar(text_frame, orient="vertical", command=self.text_widget.yview)  
+        scroll_x = ttk.Scrollbar(text_frame, orient="horizontal", command=self.text_widget.xview)  
+        self.text_widget.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)  
+        self.text_widget.grid(row=0, column=0, sticky="nsew")  
+        scroll_y.grid(row=0, column=1, sticky="ns")  
+        scroll_x.grid(row=1, column=0, sticky="ew")  
+        text_frame.rowconfigure(0, weight=1)  
+        text_frame.columnconfigure(0, weight=1)  
+        self.text_widget.insert(tk.END, message)  
+        btn_frame = ttk.Frame(frm)  
+        btn_frame.pack(fill=tk.X, pady=(10, 0))  
+        ttk.Button(btn_frame, text="📋 复制全部", command=self.copy_all).pack(side=tk.LEFT)  
+        ttk.Button(btn_frame, text="是 (继续)", command=self.on_yes).pack(side=tk.RIGHT, padx=5)  
+        ttk.Button(btn_frame, text="否 (中止)", command=self.on_no).pack(side=tk.RIGHT, padx=5)  
+        self.result = False  
+    def copy_all(self):  
+        self.clipboard_clear()  
+        self.clipboard_append(self.text_widget.get("1.0", tk.END).strip())  
+        messagebox.showinfo("提示", "已成功复制到剪贴板！", parent=self)  
+    def on_yes(self):  
+        self.result = True  
+        self.destroy()  
+    def on_no(self):  
+        self.result = False  
+        self.destroy()  
+  
+class DataStructDialog(tk.Toplevel):  
+    def __init__(self, parent, total_data, expected_chips, site_count, default_loop):  
+        super().__init__(parent)  
+        self.title("数据结构配置面板")  
+        self.geometry("550x380")  
+        self.transient(parent)  
+        self.grab_set()  
+        self.configure(bg="#F4F5F7")  
+        self.resizable(False, False)  
+        self.result_loop = None  
+        self.result_avg = False  
+  
+        parent_x = parent.winfo_rootx()  
+        parent_y = parent.winfo_rooty()  
+        parent_width = parent.winfo_width()  
+        parent_height = parent.winfo_height()  
+        self.geometry(f"+{parent_x + (parent_width - 550)//2}+{parent_y + (parent_height - 380)//2}")  
+  
+        frm = ttk.Frame(self, padding=20)  
+        frm.pack(fill=tk.BOTH, expand=True)  
+  
+        self.var_chips = tk.StringVar(value=str(expected_chips))  
+        self.var_loop = tk.StringVar(value=str(default_loop))  
+        self.var_avg = tk.BooleanVar(value=True)  
+  
+        input_frame = ttk.Frame(frm)  
+        input_frame.pack(fill=tk.X, pady=(0, 15))  
+          
+        ttk.Label(input_frame, text="芯片总数:", font=("Microsoft YaHei UI", 10)).grid(row=0, column=0, padx=5, pady=5, sticky="e")  
+        e_chips = ttk.Entry(input_frame, textvariable=self.var_chips, width=10, font=("Microsoft YaHei UI", 11))  
+        e_chips.grid(row=0, column=1, padx=5, pady=5, sticky="w")  
+          
+        ttk.Label(input_frame, text="每颗芯片的 Loop 次数:", font=("Microsoft YaHei UI", 10)).grid(row=1, column=0, padx=5, pady=5, sticky="e")  
+        e_loop = ttk.Entry(input_frame, textvariable=self.var_loop, width=10, font=("Microsoft YaHei UI", 11))  
+        e_loop.grid(row=1, column=1, padx=5, pady=5, sticky="w")  
+  
+        chk_avg = ttk.Checkbutton(frm, text="计算每颗芯片所有 Loop 的平均值（如果不勾选，将只保留首份数据）",   
+                                  variable=self.var_avg, command=self.update_info)  
+        chk_avg.pack(anchor="w", pady=(0, 15))  
+  
+        self.lbl_info = tk.Label(frm, text="", justify=tk.LEFT, anchor="w", fg="#333", font=("Microsoft YaHei UI", 10))  
+        self.lbl_info.pack(fill=tk.X, pady=(0, 10))  
+  
+        btn_frame = ttk.Frame(frm)  
+        btn_frame.pack(fill=tk.X, side=tk.BOTTOM, pady=(15, 0))  
+        ttk.Button(btn_frame, text="确认并开始解析", command=self.on_ok).pack(side=tk.RIGHT, padx=10)  
+        ttk.Button(btn_frame, text="取消", command=self.on_cancel).pack(side=tk.RIGHT)  
+  
+        self.total_data = total_data  
+        self.site_count = site_count  
+  
+        self.var_chips.trace_add("write", lambda *a: self.update_info())  
+        self.var_loop.trace_add("write", lambda *a: self.update_info())  
+          
+        self.update_info()  
+  
+    def update_info(self):  
+        try:  
+            chips = int(self.var_chips.get())  
+            loop = int(self.var_loop.get())  
+            if chips <= 0 or loop <= 0: raise ValueError  
+              
+            groups = chips // self.site_count  
+            total_need_blocks = groups * loop  
+            real_scanned = self.total_data // self.site_count if self.site_count > 0 else self.total_data  
+              
+            info_text = f"根据设定（{chips}颗芯片 ÷ {self.site_count}个Site并行 × {loop}次Loop）：\n"  
+            info_text += f"▶ 预期需要 {total_need_blocks} 份数据块。\n"  
+            info_text += f"▶ 当前扫描到 {real_scanned} 份数据块。\n"  
+              
+            if total_need_blocks > real_scanned:  
+                info_text += f"⚠️ 警告：数据量不足！缺 {total_need_blocks - real_scanned} 份，末尾芯片数据将缺失。"  
+                self.lbl_info.config(fg="red")  
+            elif total_need_blocks < real_scanned:  
+                info_text += f"ℹ️ 多余的 {real_scanned - total_need_blocks} 份数据将被忽略。\n"  
+                self.lbl_info.config(fg="#555")  
+            else:  
+                info_text += "✅ 数据量完美匹配。\n"  
+                self.lbl_info.config(fg="green")  
+  
+            if not self.var_avg.get():  
+                if groups > 0:  
+                    info_text += f"\n💡 提示：由于您勾选了不计算平均值，每颗芯片只保留首份数据。\n"  
+                    info_text += f"例如：样片 {self.start_no}, {self.start_no+1} 将保留第 1 份；\n"  
+                    info_text += f"样片 {self.start_no+self.site_count}, {self.start_no+self.site_count+1} 将保留第 {loop+1} 份。"  
+                else:  
+                    info_text += "\n💡 提示：由于您勾选了不计算平均值，将只保留每颗芯片的首份数据。"  
+              
+            self.lbl_info.config(text=info_text)  
+        except Exception:  
+            self.lbl_info.config(text="请输入有效的正整数！", fg="red")  
+  
+    def on_ok(self):  
+        try:  
+            chips = int(self.var_chips.get())  
+            loop = int(self.var_loop.get())  
+            if chips <= 0 or loop <= 0: raise ValueError  
+              
+            if chips % self.site_count != 0:  
+                if not messagebox.askyesno("警告", f"芯片总数 {chips} 不能被 Site 数 {self.site_count} 整除。\n是否强制均分？(多出的芯片将按顺序分配)", parent=self):  
+                    return  
+  
+            self.result_loop = loop  
+            self.result_avg = self.var_avg.get()  
+            self.destroy()  
+        except ValueError:  
+            messagebox.showerror("错误", "请输入大于 0 的有效整数！", parent=self)  
+  
+    def on_cancel(self):  
+        self.destroy()  
+  
+# ================= 工具函数 =================  
+def norm_name(s):  
+    s = str(s).strip().lower()  
+    s = re.sub(r'_[bw]$', '', s)  
+    return re.sub(r"[^a-z0-9]", "", s)  
+  
+def extract_num(s):  
+    m = re.search(r'\d+', str(s))  
+    return m.group(0) if m else ""  
+  
+def clean_float_str(s):  
+    s = str(s).strip()  
+    if not s: return s  
+    if '.' in s and ('e' not in s.lower()):  
+        s = s.rstrip('0').rstrip('.')  
+    return s  
+  
+def safe_float(val):  
+    if val is None or str(val).strip() == "" or str(val).lower() == "none": return None  
+    try: return float(val)  
+    except ValueError: return str(val)  
+  
+def convert_value(val, from_unit, to_unit):  
+    if not from_unit or not to_unit or from_unit == to_unit or not str(val).strip(): return val  
+    u1, u2 = str(from_unit).strip().lower(), str(to_unit).strip().lower()  
+    if u1 == u2: return val  
+    try:  
+        v = float(val)  
+        if u1 in UNIT_MULTIPLIER and u2 in UNIT_MULTIPLIER:  
+            return v * (UNIT_MULTIPLIER[u1] / UNIT_MULTIPLIER[u2])  
+    except: pass  
+    return val  
+  
+def detect_machine_model(rows, csv_path=""):  
+    keywords = ['tester type', 'tester name', 'computer name', 'test program', 'tester id']  
+    for row in rows[:40]:  
+        row_text = " ".join(str(x) for x in row).lower()  
+        if any(k in row_text for k in keywords):  
+            models = re.findall(r'(33\d{2}|34\d{2}|35\d{2}|36\d{2})', row_text)  
+            if models: return models[0]  
+    if csv_path:  
+        name = os.path.basename(csv_path)  
+        models = re.findall(r'(33\d{2}|34\d{2}|35\d{2}|36\d{2})', name)  
+        if models: return models[0]  
+    return ""  
+  
+def read_csv_rows(path):  
+    encodings = ["utf-8-sig", "gbk", "gb18030", "latin1"]  
+    for enc in encodings:  
+        try:  
+            with open(path, "r", encoding=enc, newline="") as f:  
+                return list(csv.reader(f))  
+        except UnicodeDecodeError: continue  
+    raise ValueError("文件编码无法识别")  
+  
+def cell(row, j):  
+    if row is None or j == -1: return ""  
+    if j < len(row): return str(row[j]).strip()  
+    return ""  
+  
+# ================= 解析核心 =================  
+def parse_long_format(rows, header_idx, log, start_no, expected_chips=1):  
+    header = rows[header_idx]  
+    col_site = col_testno = col_measno = col_testname = col_pf = -1  
+    col_pinname = col_low = col_low_unit = col_high = col_high_unit = col_measured = col_unit = -1  
+      
+    for j, val in enumerate(header):  
+        v = norm_name(val)  
+        if v in ("siteno", "site"): col_site = j  
+        elif v in ("testno", "testnum"): col_testno = j  
+        elif v in ("measno", "measnum", "measurementno"): col_measno = j  
+        elif v in ("testname", "testitem"): col_testname = j  
+        elif v in ("pf", "passfail"): col_pf = j  
+        elif v in ("pinname", "pin"): col_pinname = j  
+        elif v in ("low", "lsl", "limitl"):   
+            col_low = j  
+            if j + 1 < len(header) and norm_name(header[j+1]) in ("unit", "uom"): col_low_unit = j + 1  
+        elif v in ("high", "usl", "limith"):   
+            col_high = j  
+            if j + 1 < len(header) and norm_name(header[j+1]) in ("unit", "uom"): col_high_unit = j + 1  
+        elif v in ("measured", "measure", "result"):   
+            col_measured = j  
+            if j + 1 < len(header) and norm_name(header[j+1]) in ("unit", "uom"): col_unit = j + 1  
+                  
+    test_keys, test_map, unique_tests = [], {}, []  
+      
+    for r in rows[header_idx+1:]:  
+        if not r or col_testname >= len(r): continue  
+        tn = str(r[col_testname]).strip()  
+        if not tn or tn.lower() in ["test name", "testname", "test no", "testno", "site no", "siteno"]: continue  
+        pn = str(r[col_pinname]).strip() if col_pinname != -1 and col_pinname < len(r) else ""  
+        key = (tn, pn)  
+        if key not in test_map:  
+            test_map[key] = len(test_keys)  
+            test_keys.append(key)  
+              
+            high_val = str(r[col_high]).strip() if col_high != -1 and col_high < len(r) else ""  
+            high_unit = str(r[col_high_unit]).strip() if col_high_unit != -1 and col_high_unit < len(r) else ""  
+            low_val = str(r[col_low]).strip() if col_low != -1 and col_low < len(r) else ""  
+            low_unit = str(r[col_low_unit]).strip() if col_low_unit != -1 and col_low_unit < len(r) else ""  
+            meas_unit = str(r[col_unit]).strip() if col_unit != -1 and col_unit < len(r) else ""  
+              
+            if high_unit and meas_unit and high_unit.lower() != meas_unit.lower(): high_val = clean_float_str(convert_value(high_val, high_unit, meas_unit))  
+            if low_unit and meas_unit and low_unit.lower() != meas_unit.lower(): low_val = clean_float_str(convert_value(low_val, low_unit, meas_unit))  
+              
+            unique_tests.append({  
+                "col": len(test_keys),   
+                "test_no": str(r[col_testno]).strip() if col_testno != -1 and col_testno < len(r) else "",  
+                "test_name": tn, "pin_name": pn,  
+                "limit_h": clean_float_str(high_val), "limit_l": clean_float_str(low_val),  
+                "unit": meas_unit  
+            })  
+  
+    site_data, site_current_keys, site_loop_count, long_fail_records = {}, {}, {}, []  
+      
+    for r in rows[header_idx+1:]:  
+        if not r: continue  
+        tn = str(r[col_testname]).strip() if col_testname != -1 and col_testname < len(r) else ""  
+        if not tn or tn.lower() in ["test name", "testname", "test no", "testno", "site no", "siteno"]: continue  
+        pn = str(r[col_pinname]).strip() if col_pinname != -1 and col_pinname < len(r) else ""  
+        key = (tn, pn)  
+        if key not in test_map: continue  
+          
+        site_val = str(r[col_site]).strip() if col_site != -1 and col_site < len(r) else "1"  
+        site = int(site_val) if site_val.isdigit() else 1  
+          
+        if site not in site_current_keys:  
+            site_current_keys[site] = set()  
+            site_loop_count[site] = 0  
+            site_data[site] = {}  
+              
+        testno_val = str(r[col_testno]).strip() if col_testno != -1 and col_testno < len(r) else ""  
+        measno_val = str(r[col_measno]).strip() if col_measno != -1 and col_measno < len(r) else ""  
+        loop_key = (testno_val, measno_val, tn, pn)  
+          
+        if loop_key in site_current_keys[site]:  
+            site_current_keys[site].clear()  
+            site_loop_count[site] += 1  
+              
+        site_current_keys[site].add(loop_key)  
+        loop = site_loop_count[site]  
+          
+        if loop not in site_data[site]: site_data[site][loop] = {}  
+        meas_val = str(r[col_measured]).strip() if col_measured != -1 and col_measured < len(r) else ""  
+        site_data[site][loop][test_map[key]] = meas_val  
+          
+        pf_val = str(r[col_pf]).strip().upper() if col_pf != -1 and col_pf < len(r) else ""  
+        if pf_val and pf_val not in ("PASS", "P", "1") and meas_val:  
+            rec = unique_tests[test_map[key]]  
+            long_fail_records.append((tn, pn, meas_val, rec["limit_l"], rec["limit_h"]))  
+  
+    data_rows = []  
+    max_loop = max((max(d.keys()) if d else 0 for d in site_data.values()), default=0)  
+    for loop in range(max_loop + 1):  
+        for site in sorted(site_data.keys()):  
+            row_data = [""] * (len(unique_tests) + 1)  
+            row_data[0] = str(site)  
+            for t_idx, val in site_data[site].get(loop, {}).items():  
+                row_data[t_idx + 1] = val  
+            data_rows.append(row_data)  
+              
+    return unique_tests, data_rows, set(site_data.keys()), -1, -1, 0, long_fail_records  
+  
+def parse_test_csv(rows, start_no, log, expected_chips=1):  
+    is_long_format = False  
+    header_idx = -1  
+    for i, row in enumerate(rows[:50]):  
+        row_text = [norm_name(c) for c in row]  
+        if "testname" in row_text and "measured" in row_text:  
+            is_long_format = True  
+            header_idx = i  
+            break  
+  
+    if is_long_format:  
+        return parse_long_format(rows, header_idx, log, start_no, expected_chips)  
+  
+    header_start = -1  
+    for i, row in enumerate(rows):  
+        for j, val in enumerate(row):  
+            if norm_name(val) in ["testno", "testnum", "test#"]:  
+                if any(str(c).strip().isdigit() for c in row[j+1:]):  
+                    header_start = i  
+                    break  
+        if header_start != -1: break  
+  
+    if header_start == -1: raise ValueError("未找到有效的 Test No 行。")  
+  
+    test_no_row = rows[header_start]  
+    col_sn = col_site = col_bin = test_no_col_idx = -1  
+  
+    for j, val in enumerate(test_no_row):  
+        if norm_name(val) in ["testno", "testnum", "test#"]:  
+            test_no_col_idx = j  
+            break  
+  
+    for r_idx in range(header_start, min(len(rows), header_start + 50)):  
+        for j, val in enumerate(rows[r_idx]):  
+            v = norm_name(val)  
+            if v in ["sn", "serial", "serialno", "serialnum", "sn#", "serial#"]: col_sn = j  
+            elif v in ["site", "site#", "siteno", "siteid", "siteindex"]: col_site = j  
+            elif "bin" in v and v not in ["testname", "testno"]:  
+                if test_no_col_idx == -1 or j < test_no_col_idx: col_bin = j  
+  
+    test_cols = [j for j, val in enumerate(test_no_row) if j > test_no_col_idx and str(val).strip().isdigit()]  
+  
+    header_values = {}  
+    data_start = None  
+      
+    for i in range(header_start, len(rows)):  
+        row = rows[i]  
+        if not row or not any(str(c).strip() for c in row): continue  
+        first_col = norm_name(row[0]) if row[0] else ""  
+          
+        if "testno" in first_col: header_values["test_no"] = row  
+        elif "testname" in first_col: header_values["test_name"] = row  
+        elif "pinname" in first_col: header_values["pin_name"] = row  
+        elif "limith" in first_col: header_values["limit_h"] = row  
+        elif "limitl" in first_col: header_values["limit_l"] = row  
+        elif "unit" in first_col or "uom" in first_col: header_values["unit"] = row  
+        else:  
+            if "unit" not in header_values:  
+                test_vals = [str(row[j]).strip().lower() for j in test_cols if j < len(row) and str(row[j]).strip()]  
+                if test_vals and sum(1 for v in test_vals if v in UNIT_SYMBOLS) > len(test_vals) * 0.3:  
+                    header_values["unit"] = row  
+                    continue  
+            if "test_name" in header_values:  
+                has_number = any(val.strip() and any(c.isdigit() or c in "+-." for c in val) for val in row[test_cols[0]:] if val.strip())  
+                if has_number:  
+                    data_start = i  
+                    break  
+  
+    if data_start is None: raise ValueError("未能找到数据行。")  
+  
+    data_rows = []  
+    for r in rows[data_start:]:  
+        if not any(str(c).strip() for c in r): continue  
+        if test_no_col_idx != -1 and test_no_col_idx < len(r):  
+            if not str(r[test_no_col_idx]).strip().isdigit(): break  
+        data_rows.append(r)  
+  
+    site_vals = set()  
+    if col_site != -1:  
+        site_vals = {int(str(r[col_site]).strip()) for r in data_rows if col_site < len(r) and str(r[col_site]).strip().isdigit()}  
+  
+    records = []  
+    for j in test_cols:  
+        records.append({  
+            "col": j, "test_no": cell(header_values.get("test_no"), j),  
+            "test_name": cell(header_values.get("test_name"), j), "pin_name": cell(header_values.get("pin_name"), j),  
+            "limit_h": clean_float_str(cell(header_values.get("limit_h"), j)), "limit_l": clean_float_str(cell(header_values.get("limit_l"), j)),  
+            "unit": cell(header_values.get("unit"), j),  
+        })  
+    return records, data_rows, site_vals, col_bin, col_sn, col_site, []  
+  
+def pick_row_for_no(no, data_struct):  
+    if "sn_map" in data_struct and no in data_struct["sn_map"]:  
+        rows = data_struct["sn_map"][no]  
+        return rows[0] if isinstance(rows, list) else rows  
+    start_no, rows = data_struct.get("start_no"), data_struct.get("rows", [])  
+    if start_no is None: return None  
+    idx = no - start_no  
+    return rows[idx] if 0 <= idx < len(rows) else None  
+  
+def calc_stats(vals, lsl, usl):  
+    arr = np.array([v for v in vals if isinstance(v, (int, float))])  
+    if len(arr) == 0: return None, None, None, None, None, None  
+    mean, std, mn, mx = np.mean(arr), np.std(arr, ddof=1) if len(arr) > 1 else 0, np.min(arr), np.max(arr)  
+    if not isinstance(lsl, (int, float)) or not isinstance(usl, (int, float)): return mean, mn, mx, std, None, None  
+    cp = (usl - lsl) / (6 * std) if std > 0 else float('inf')  
+    cpk = min((usl - mean), (mean - lsl)) / (3 * std) if std > 0 else float('inf')  
+    return mean, mn, mx, std, cp, cpk  
+  
+def calc_pearson(x, y):  
+    valid = [(a, b) for a, b in zip(x, y) if isinstance(a, (int, float)) and isinstance(b, (int, float))]  
+    if len(valid) < 2: return 0.0  
+    x_arr, y_arr = zip(*valid)  
+    if np.std(x_arr) == 0 or np.std(y_arr) == 0: return 0.0  
+    return np.corrcoef(x_arr, y_arr)[0, 1]  
+  
+# ================= 深度分析看板 =================  
+class DashboardWindow(tk.Toplevel):  
+    def __init__(self, master, app_instance):  
+        super().__init__(master)  
+        self.app = app_instance  
+        self.geometry("1400x900")  
+        self.title("Chroma_CsvAnalyzer 深度分析看板")  
+          
+        is_single = self.app.is_single_mode  
+        default_val = True if is_single else False  
+          
+        self.name_left = self.app.machine_left_var.get() or "待测机台"  
+        self.name_right = self.app.machine_right_var.get() or "Golden机台"  
+        target_vals = [self.name_left, self.name_right, "两者对比"]  
+  
+        frm_ctrl = ttk.Frame(self, padding=10)  
+        frm_ctrl.pack(fill=tk.X)  
+        ttk.Button(frm_ctrl, text="< 上一页", command=lambda: self.change_sheet(-1)).pack(side=tk.LEFT, padx=5)  
+        self.lbl_sheet = ttk.Label(frm_ctrl, text="当前样片：", font=("Microsoft YaHei UI", 11, "bold"))  
+        self.lbl_sheet.pack(side=tk.LEFT, padx=10)  
+        ttk.Button(frm_ctrl, text="下一页 >", command=lambda: self.change_sheet(1)).pack(side=tk.LEFT, padx=5)  
+        ttk.Separator(frm_ctrl, orient='vertical').pack(side=tk.LEFT, fill='y', padx=15)  
+  
+        ttk.Label(frm_ctrl, text="测试项:").pack(side=tk.LEFT, padx=5)  
+        test_names = sorted(list(set(rec["test_name"] for rec in self.app.left_data["records"])))  
+        self.cb_test = ttk.Combobox(frm_ctrl, values=test_names, state="readonly", width=35)  
+        self.cb_test.pack(side=tk.LEFT, padx=5)  
+        if test_names: self.cb_test.current(0)  
+        self.cb_test.bind("<<ComboboxSelected>>", lambda e: self.update_charts())   
+        ttk.Button(frm_ctrl, text="刷新数据", command=self.update_charts).pack(side=tk.LEFT, padx=15)  
+          
+        # ★ 导出按钮  
+        self.btn_export = ttk.Button(frm_ctrl, text="📥 导出全部样片PDF", command=self.export_all_pdf)  
+        self.btn_export.pack(side=tk.RIGHT, padx=10)  
+  
+        frm_opts = ttk.Frame(self, padding=(10, 0, 10, 10))  
+        frm_opts.pack(fill=tk.X)  
+          
+        self.var_minmax = tk.BooleanVar(value=default_val)  
+        self.var_mean = tk.BooleanVar(value=default_val)  
+        self.var_std = tk.BooleanVar(value=False)  
+          
+        f_minmax = ttk.Frame(frm_opts)  
+        f_minmax.pack(side=tk.LEFT, padx=10)  
+        self.chk_minmax = ttk.Checkbutton(f_minmax, text="标注 Min/Max 点", variable=self.var_minmax, command=self.update_charts)  
+        self.chk_minmax.pack(side=tk.LEFT)  
+        ToolTip(self.chk_minmax, "基于图表所选机台(待测/Golden)当前批次所有芯片的测量值，\n标出最大值和最小值")  
+        self.cb_minmax_target = ttk.Combobox(f_minmax, values=target_vals, state="readonly", width=12)  
+        self.cb_minmax_target.current(0)  
+        self.cb_minmax_target.bind("<<ComboboxSelected>>", lambda e: self.update_charts())  
+        self.cb_minmax_target.pack(side=tk.LEFT, padx=(5,0))  
+  
+        f_mean = ttk.Frame(frm_opts)  
+        f_mean.pack(side=tk.LEFT, padx=10)  
+        self.chk_mean = ttk.Checkbutton(f_mean, text="绘制 Mean 线", variable=self.var_mean, command=self.update_charts)  
+        self.chk_mean.pack(side=tk.LEFT)  
+        ToolTip(self.chk_mean, "基于图表所选机台(待测/Golden)当前批次所有芯片的测量值\n计算出的平均值")  
+        self.cb_mean_target = ttk.Combobox(f_mean, values=target_vals, state="readonly", width=12)  
+        self.cb_mean_target.current(0)  
+        self.cb_mean_target.bind("<<ComboboxSelected>>", lambda e: self.update_charts())  
+        self.cb_mean_target.pack(side=tk.LEFT, padx=(5,0))  
+  
+        f_std = ttk.Frame(frm_opts)  
+        f_std.pack(side=tk.LEFT, padx=10)  
+        self.chk_std = ttk.Checkbutton(f_std, text="绘制 ±3 Sigma 线", variable=self.var_std, command=self.update_charts)  
+        self.chk_std.pack(side=tk.LEFT)  
+        ToolTip(self.chk_std, "基于图表所选机台(待测/Golden)的数据计算出的标准差，\n绘制 Mean ± 3σ 的控制限")  
+        self.cb_std_target = ttk.Combobox(f_std, values=target_vals, state="readonly", width=12)  
+        self.cb_std_target.current(0)  
+        self.cb_std_target.bind("<<ComboboxSelected>>", lambda e: self.update_charts())  
+        self.cb_std_target.pack(side=tk.LEFT, padx=(5,0))  
+  
+        if is_single:  
+            self.cb_minmax_target.configure(state="disabled")  
+            self.cb_mean_target.configure(state="disabled")  
+            self.cb_std_target.configure(state="disabled")  
+  
+        self.notebook = ttk.Notebook(self)  
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))  
+        self.tab_line, self.tab_scatter, self.tab_hist = ttk.Frame(self.notebook), ttk.Frame(self.notebook), ttk.Frame(self.notebook)  
+        self.notebook.add(self.tab_line, text=" 📈 趋势折线 ")  
+        self.notebook.add(self.tab_scatter, text=" 🎯 散点相关 ")  
+        self.notebook.add(self.tab_hist, text=" 📊 直方分布 ")  
+          
+        self.canvas_line = self.canvas_scatter = self.canvas_hist = None  
+        self.fig_line = self.fig_scatter = self.fig_hist = None  
+          
+        # 延迟100ms渲染，防白屏卡死  
+        self.after(100, self.update_charts)  
+  
+    def _bind_legend_hover(self, ax, canvas):  
+        """图例悬停高亮交互"""  
+        if hasattr(self, '_hover_cid') and self._hover_cid is not None:  
+            try: canvas.mpl_disconnect(self._hover_cid)  
+            except: pass  
+            self._hover_cid = None  
+  
+        legend = ax.get_legend()  
+        if not legend: return  
+  
+        texts = legend.get_texts()  
+        lines_dict = {}  
+        for line_obj in ax.lines:  
+            lbl = line_obj.get_label()  
+            # 过滤掉辅助线  
+            if lbl and not lbl.startswith('_') and not lbl.startswith('Limit') and not lbl.startswith('Mean') and not lbl.startswith('Max') and not lbl.startswith('Min') and '±3σ' not in lbl:  
+                lines_dict[line_obj] = lbl  
+  
+        if not lines_dict: return  
+  
+        orig_state = {}  
+        for line_obj in lines_dict.keys():  
+            orig_state[line_obj] = (line_obj.get_linewidth(), line_obj.get_alpha(), line_obj.get_zorder())  
+              
+        current_highlight = [None]  
+  
+        def on_motion(event):  
+            new_highlight = None  
+            if event.inaxes is not None:  
+                for text in texts:  
+                    if text.get_window_extent().contains(event.x, event.y):  
+                        new_highlight = text.get_text()  
+                        break  
+  
+            # 防抖动：目标没变不重绘  
+            if current_highlight[0] == new_highlight:  
+                return  
+            current_highlight[0] = new_highlight  
+              
+            for line_obj, lbl in lines_dict.items():  
+                if new_highlight is None:  
+                    lw, alpha, zorder = orig_state[line_obj]  
+                    line_obj.set_linewidth(lw)  
+                    line_obj.set_alpha(alpha)  
+                    line_obj.set_zorder(zorder)  
+                elif lbl == new_highlight:  
+                    line_obj.set_linewidth(3.0)  
+                    line_obj.set_alpha(1.0)  
+                    line_obj.set_zorder(10)  
+                else:  
+                    line_obj.set_linewidth(1)  
+                    line_obj.set_alpha(0.05) # 极淡  
+                    line_obj.set_zorder(1)  
+              
+            canvas.draw_idle()  
+  
+        self._hover_cid = canvas.mpl_connect('motion_notify_event', on_motion)  
+  
+    def change_sheet(self, delta):  
+        values = list(self.app.cb_sheet['values'])  
+        if not values: return  
+        try:  
+            current_no = self.app.preview_sheet_var.get()  
+            if current_no == "GLOBAL":  
+                if delta == -1:  
+                    new_no = values[-1]  
+                    self.app.preview_sheet_var.set(new_no)  
+                    self.app.update_treeview(int(new_no))  
+                    self.update_charts()  
+                return  
+  
+            idx = values.index(current_no)  
+            new_idx = idx + delta  
+              
+            if new_idx >= len(values):  
+                self.app.preview_sheet_var.set("GLOBAL")  
+                self.app.tree.delete(*self.app.tree.get_children())  
+                self.lbl_sheet.config(text="当前样片：全局趋势集合")  
+                self.update_charts()  
+            elif 0 <= new_idx < len(values):  
+                new_no = values[new_idx]  
+                self.app.preview_sheet_var.set(new_no)  
+                self.app.update_treeview(int(new_no))  
+                self.update_charts()  
+        except Exception: pass  
+  
+    def get_chart_data_for_no(self, current_no):  
+        selected_test = self.cb_test.get()  
+        if not selected_test: return None  
+          
+        l_records = self.app.left_data["records"]  
+        l_row = pick_row_for_no(current_no, self.app.left_data)  
+        r_row = pick_row_for_no(current_no, self.app.right_data) if self.app.right_data else None  
+  
+        x_pins, y_left, y_right, limit_h_vals, limit_l_vals = [], [], [], [], []  
+        left_test_count = {}  
+          
+        for rec in l_records:  
+            if rec["test_name"] != selected_test: continue  
+            tn, pn = norm_name(rec["test_name"]), norm_name(rec["pin_name"])  
+            val_left, val_right, matched_rec = "", "", None  
+              
+            if r_row:  
+                if (tn, pn) in self.app.right_data["map_exact"]: matched_rec = self.app.right_data["map_exact"][(tn, pn)]  
+                else:  
+                    num = extract_num(pn)  
+                    if num and (tn, num) in self.app.right_data["map_num"]: matched_rec = self.app.right_data["map_num"][(tn, num)]  
+                    elif tn in self.app.right_data["map_test"] and self.app.right_data["map_test"][tn]:  
+                        count = left_test_count.get(tn, 0)  
+                        if count < len(self.app.right_data["map_test"][tn]): matched_rec = self.app.right_data["map_test"][tn][count]  
+                              
+            left_test_count[tn] = left_test_count.get(tn, 0) + 1  
+            if l_row is not None and rec["col"] < len(l_row): val_left = l_row[rec["col"]]  
+              
+            h_val, l_val = None, None  
+            if matched_rec:  
+                h_val, l_val = safe_float(matched_rec["limit_h"]), safe_float(matched_rec["limit_l"])  
+                if r_row is not None and matched_rec["col"] < len(r_row):  
+                    val_right = r_row[matched_rec["col"]]  
+                    if rec["unit"] and matched_rec["unit"] and rec["unit"] != matched_rec["unit"]:  
+                        val_right = convert_value(val_right, matched_rec["unit"], rec["unit"])  
+            else:  
+                h_val, l_val = safe_float(rec["limit_h"]), safe_float(rec["limit_l"])  
+                  
+            if str(val_left).strip() != "" or (r_row and str(val_right).strip() != ""):  
+                try:  
+                    x_pins.append(rec["pin_name"])  
+                    y_left.append(float(val_left) if str(val_left).strip() != "" else None)  
+                    if r_row: y_right.append(float(val_right) if str(val_right).strip() != "" else None)  
+                    limit_h_vals.append(h_val if isinstance(h_val, (int, float)) else None)  
+                    limit_l_vals.append(l_val if isinstance(l_val, (int, float)) else None)  
+                except ValueError: pass  
+        return (x_pins, y_left, y_right, limit_h_vals, limit_l_vals) if x_pins else None  
+  
+    def get_chart_data(self):  
+        selected_test = self.cb_test.get()  
+        if not selected_test: return None  
+        try: current_no = int(self.app.preview_sheet_var.get())  
+        except: current_no = self.app.start_no  
+        self.lbl_sheet.config(text=f"当前样片：{current_no}")  
+        return self.get_chart_data_for_no(current_no)  
+  
+    def update_charts(self):  
+        selected_test = self.cb_test.get()  
+        if not selected_test: return  
+  
+        is_global = self.app.preview_sheet_var.get() == "GLOBAL"  
+        state = tk.DISABLED if is_global else tk.NORMAL  
+        self.chk_minmax.config(state=state)  
+        self.chk_mean.config(state=state)  
+        self.chk_std.config(state=state)  
+          
+        if not self.app.is_single_mode:  
+            self.cb_minmax_target.configure(state=state)  
+            self.cb_mean_target.configure(state=state)  
+            self.cb_std_target.configure(state=state)  
+  
+        if is_global:  
+            self.lbl_sheet.config(text="当前样片：全局趋势集合")  
+            if self.canvas_line is None:  
+                self.fig_line = Figure(figsize=(10, 6), dpi=100)  
+                self.canvas_line = FigureCanvasTkAgg(self.fig_line, master=self.tab_line)  
+                self.canvas_line.get_tk_widget().pack(fill=tk.BOTH, expand=True)  
+            else:  
+                self.fig_line.clf()  
+                  
+            ax_line = self.fig_line.add_subplot(111)  
+              
+            x_pins_template = []  
+            for rec in self.app.left_data["records"]:  
+                if rec["test_name"] == selected_test:  
+                    x_pins_template.append(rec["pin_name"])  
+                      
+            has_data = False  
+            for chip_no, chip_rows in self.app.left_data["sn_map"].items():  
+                if not chip_rows: continue  
+                row = chip_rows[0]  
+                y_vals = []  
+                for rec in self.app.left_data["records"]:  
+                    if rec["test_name"] != selected_test: continue  
+                    val = row[rec["col"]] if rec["col"] < len(row) else ""  
+                    if str(val).strip() != "":  
+                        try: y_vals.append(float(val))  
+                        except ValueError: y_vals.append(None)  
+                    else: y_vals.append(None)  
+                          
+                valid_idx = [i for i in range(len(x_pins_template)) if y_vals[i] is not None]  
+                if valid_idx:  
+                    plot_x = [x_pins_template[i] for i in valid_idx]  
+                    plot_y = [y_vals[i] for i in valid_idx]  
+                    # 这里为了给图例留出空间，加粗一点  
+                    ax_line.plot(plot_x, plot_y, label=f"样片 {chip_no}", alpha=0.8, linewidth=1.5, marker='o', markersize=3)  
+                    has_data = True  
+                      
+            if x_pins_template:  
+                step = max(1, len(x_pins_template) // 20)  
+                ax_line.set_xticks(range(0, len(x_pins_template), step))  
+                ax_line.set_xticklabels([x_pins_template[i] for i in range(0, len(x_pins_template), step)], rotation=45)  
+            ax_line.grid(True, linestyle='--', alpha=0.6)  
+            ax_line.set_title(f"全局趋势集合 - {selected_test}")  
+              
+            if has_data:  
+                # 自适应多列图例布局：如果样片很多，让图例多列排布放到底部  
+                num_chips = len(self.app.left_data["sn_map"])  
+                if num_chips > 30:  
+                    ncol = max(1, num_chips // 10)  
+                    ax_line.legend(loc='upper center', bbox_to_anchor=(0.5, -0.15), fontsize='small', ncol=ncol, frameon=False)  
+                    self.fig_line.tight_layout()  
+                    self.fig_line.subplots_adjust(bottom=0.25) # 给底部的图例多留点白  
+                else:  
+                    ax_line.legend(loc='center left', bbox_to_anchor=(1.02, 0.5), fontsize='small', ncol=1)  
+                    self.fig_line.tight_layout()  
+                      
+            self.canvas_line.draw()  
+            # ★ 绑定全局悬停  
+            self._bind_legend_hover(ax_line, self.canvas_line)  
+              
+            # 画布填充  
+            if self.canvas_scatter is None:  
+                self.fig_scatter = Figure(figsize=(6, 6), dpi=100)  
+                self.canvas_scatter = FigureCanvasTkAgg(self.fig_scatter, master=self.tab_scatter)  
+                self.canvas_scatter.get_tk_widget().pack(fill=tk.BOTH, expand=True)  
+            else: self.fig_scatter.clf()  
+            ax_scat = self.fig_scatter.add_subplot(111)  
+            ax_scat.text(0.5, 0.5, '全局趋势模式，散点图不可用', ha='center', va='center', fontsize=12)  
+            self.canvas_scatter.draw()  
+              
+            if self.canvas_hist is None:  
+                self.fig_hist = Figure(figsize=(8, 5), dpi=100)  
+                self.canvas_hist = FigureCanvasTkAgg(self.fig_hist, master=self.tab_hist)  
+                self.canvas_hist.get_tk_widget().pack(fill=tk.BOTH, expand=True)  
+            else: self.fig_hist.clf()  
+            ax_hist = self.fig_hist.add_subplot(111)  
+            ax_hist.text(0.5, 0.5, '全局趋势模式，直方图不可用', ha='center', va='center', fontsize=12)  
+            self.canvas_hist.draw()  
+            return  
+  
+        data = self.get_chart_data()  
+        if not data: return  
+        x_pins, y_left, y_right, limit_h_vals, limit_l_vals = data  
+          
+        left_nums = [v for v in y_left if v is not None]  
+        right_nums = [v for v in y_right if v is not None]  
+        has_right = len(right_nums) > 0  
+  
+        if self.canvas_line is None:  
+            self.fig_line = Figure(figsize=(10, 6), dpi=100)  
+            self.canvas_line = FigureCanvasTkAgg(self.fig_line, master=self.tab_line)  
+            self.canvas_line.get_tk_widget().pack(fill=tk.BOTH, expand=True)  
+        else:  
+            self.fig_line.clf()  
+              
+        ax_line = self.fig_line.add_subplot(111)  
+          
+        color_left = '#1f77b4'  
+        color_right = '#ff7f0e'  
+          
+        ax_line.plot(range(len(x_pins)), y_left, label=f"{self.name_left}", color=color_left, marker='o', markersize=4, linewidth=2)  
+        if has_right:   
+            ax_line.plot(range(len(x_pins)), y_right, label=f"{self.name_right}", color=color_right, marker='s', markersize=4, linewidth=2)  
+          
+        if any(v is not None for v in limit_h_vals): ax_line.plot(range(len(x_pins)), limit_h_vals, label="Limit H", color='red', linestyle='--', linewidth=1, alpha=0.7)  
+        if any(v is not None for v in limit_l_vals): ax_line.plot(range(len(x_pins)), limit_l_vals, label="Limit L", color='red', linestyle='--', linewidth=1, alpha=0.7)  
+  
+        if self.var_mean.get():  
+            target = self.cb_mean_target.get() if not self.app.is_single_mode else self.name_left  
+            if target in (self.name_left, "两者对比") and left_nums:  
+                mean_l = np.mean(left_nums)  
+                ax_line.axhline(mean_l, color=color_left, linestyle='-', linewidth=2, alpha=0.8, label=f"Mean({self.name_left}): {mean_l:.4g}")  
+            if target in (self.name_right, "两者对比") and right_nums:  
+                mean_r = np.mean(right_nums)  
+                ax_line.axhline(mean_r, color=color_right, linestyle='-', linewidth=2, alpha=0.8, label=f"Mean({self.name_right}): {mean_r:.4g}")  
+  
+        if self.var_std.get():  
+            target = self.cb_std_target.get() if not self.app.is_single_mode else self.name_left  
+            if target in (self.name_left, "两者对比") and left_nums:  
+                mean_l, std_l = np.mean(left_nums), np.std(left_nums)  
+                if std_l > 0:  
+                    ax_line.axhline(mean_l + 3*std_l, color=color_left, linestyle=':', linewidth=1.5, alpha=0.6)  
+                    ax_line.axhline(mean_l - 3*std_l, color=color_left, linestyle=':', linewidth=1.5, alpha=0.6)  
+                    ax_line.plot([], [], color=color_left, linestyle=':', linewidth=1.5, label=f"±3σ({self.name_left}): {std_l:.3g}")  
+            if target in (self.name_right, "两者对比") and right_nums:  
+                mean_r, std_r = np.mean(right_nums), np.std(right_nums)  
+                if std_r > 0:  
+                    ax_line.axhline(mean_r + 3*std_r, color=color_right, linestyle=':', linewidth=1.5, alpha=0.6)  
+                    ax_line.axhline(mean_r - 3*std_r, color=color_right, linestyle=':', linewidth=1.5, alpha=0.6)  
+                    ax_line.plot([], [], color=color_right, linestyle=':', linewidth=1.5, label=f"±3σ({self.name_right}): {std_r:.3g}")  
+  
+        if self.var_minmax.get():  
+            target = self.cb_minmax_target.get() if not self.app.is_single_mode else self.name_left  
+              
+            if target in (self.name_left, "两者对比") and left_nums:  
+                valid_idx_l = [(i, v) for i, v in enumerate(y_left) if v is not None]  
+                if valid_idx_l:  
+                    max_i, max_v = max(valid_idx_l, key=lambda x: x[1])  
+                    min_i, min_v = min(valid_idx_l, key=lambda x: x[1])  
+                      
+                    ax_line.plot(max_i, max_v, marker='*', markersize=12, color='red', label=f'Max({self.name_left})')  
+                    ax_line.annotate(f'Max: {max_v:.4g}\n({x_pins[max_i]})', xy=(max_i, max_v), xytext=(0, 10), textcoords='offset points',  
+                                     ha='center', va='bottom', fontsize=8, color='red', bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="red", alpha=0.8))  
+                      
+                    ax_line.plot(min_i, min_v, marker='v', markersize=10, color='blue', label=f'Min({self.name_left})')  
+                    ax_line.annotate(f'Min: {min_v:.4g}\n({x_pins[min_i]})', xy=(min_i, min_v), xytext=(0, -15), textcoords='offset points',  
+                                     ha='center', va='top', fontsize=8, color='blue', bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="blue", alpha=0.8))  
+                                       
+            if has_right and target in (self.name_right, "两者对比") and right_nums:  
+                valid_idx_r = [(i, v) for i, v in enumerate(y_right) if v is not None]  
+                if valid_idx_r:  
+                    max_ri, max_rv = max(valid_idx_r, key=lambda x: x[1])  
+                    min_ri, min_rv = min(valid_idx_r, key=lambda x: x[1])  
+                      
+                    ax_line.plot(max_ri, max_rv, marker='*', markersize=12, color='#ff7f0e', label=f'Max({self.name_right})')  
+                    ax_line.annotate(f'Max: {max_rv:.4g}\n({x_pins[max_ri]})', xy=(max_ri, max_rv), xytext=(0, 15), textcoords='offset points',  
+                                     ha='center', va='bottom', fontsize=8, color='#ff7f0e', bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#ff7f0e", alpha=0.8))  
+                      
+                    ax_line.plot(min_ri, min_rv, marker='v', markersize=10, color='#8c564b', label=f'Min({self.name_right})')  
+                    ax_line.annotate(f'Min: {min_rv:.4g}\n({x_pins[min_ri]})', xy=(min_ri, min_rv), xytext=(0, -20), textcoords='offset points',  
+                                     ha='center', va='top', fontsize=8, color='#8c564b', bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#8c564b", alpha=0.8))  
+  
+        step = max(1, len(x_pins) // 20)  
+        ax_line.set_xticks(range(0, len(x_pins), step))  
+        ax_line.set_xticklabels([x_pins[i] for i in range(0, len(x_pins), step)], rotation=45)  
+        ax_line.grid(True, linestyle='--', alpha=0.6)  
+        ax_line.legend(loc='upper center', bbox_to_anchor=(0.5, -0.15), ncol=5, frameon=False, fontsize=9)  
+        self.fig_line.tight_layout()  
+        self.canvas_line.draw()  
+          
+        # ★ 绑定单样片悬停  
+        self._bind_legend_hover(ax_line, self.canvas_line)  
+  
+        if self.canvas_scatter is None:  
+            self.fig_scatter = Figure(figsize=(6, 6), dpi=100)  
+            self.canvas_scatter = FigureCanvasTkAgg(self.fig_scatter, master=self.tab_scatter)  
+            self.canvas_scatter.get_tk_widget().pack(fill=tk.BOTH, expand=True)  
+        else:  
+            self.fig_scatter.clf()  
+  
+        ax_scat = self.fig_scatter.add_subplot(111)  
+        valid_pairs = [(l, r) for l, r in zip(y_left, y_right) if l is not None and r is not None]  
+        if valid_pairs:  
+            xs, ys = zip(*valid_pairs)  
+            sc = ax_scat.scatter(xs, ys, c=np.arange(len(xs)), cmap='tab20', alpha=0.8, edgecolors='k')  
+            ax_scat.plot([min(xs+ys), max(xs+ys)], [min(xs+ys), max(xs+ys)], 'r--', label='Ideal (Y=X)')  
+            ax_scat.set_xlabel("Measure" if not has_right else (self.app.machine_left_var.get() or "机台A"))  
+            ax_scat.set_ylabel(self.app.machine_right_var.get() or "机台B")  
+            ax_scat.legend(); ax_scat.grid(True, linestyle='--', alpha=0.6)  
+        else:  
+            ax_scat.text(0.5, 0.5, '单文件分析模式 (无对比数据)' if not has_right else 'No valid numeric data', ha='center', va='center')  
+        self.fig_scatter.tight_layout()  
+        self.canvas_scatter.draw()  
+  
+        if self.canvas_hist is None:  
+            self.fig_hist = Figure(figsize=(8, 5), dpi=100)  
+            self.canvas_hist = FigureCanvasTkAgg(self.fig_hist, master=self.tab_hist)  
+            self.canvas_hist.get_tk_widget().pack(fill=tk.BOTH, expand=True)  
+        else:  
+            self.fig_hist.clf()  
+              
+        ax_hist = self.fig_hist.add_subplot(111)  
+        if left_nums or right_nums:  
+            ax_hist.hist(left_nums, bins='auto', alpha=0.5, label=f"Measure", color='#1f77b4')  
+            if has_right: ax_hist.hist(right_nums, bins='auto', alpha=0.5, label=f"{self.app.machine_right_var.get()}", color='#ff7f0e')  
+            ax_hist.set_xlabel("测试值"); ax_hist.set_ylabel("出现频次"); ax_hist.legend(); ax_hist.grid(True, linestyle='--', alpha=0.6)  
+        else:  
+            ax_hist.text(0.5, 0.5, 'No numeric data', ha='center', va='center')  
+        self.fig_hist.tight_layout()  
+        self.canvas_hist.draw()  
+  
+    def _render_trend_figure(self, sheet_no, is_global=False):  
+        """纯后台绘图，供导出PDF使用"""  
+        fig = Figure(figsize=(11, 6.5), dpi=150)  
+        ax = fig.add_subplot(111)  
+          
+        if is_global:  
+            selected_test = self.cb_test.get()  
+            x_pins_template = []  
+            for rec in self.app.left_data["records"]:  
+                if rec["test_name"] == selected_test:  
+                    x_pins_template.append(rec["pin_name"])  
+                      
+            for chip_no, chip_rows in self.app.left_data["sn_map"].items():  
+                if not chip_rows: continue  
+                row = chip_rows[0]  
+                y_vals = []  
+                for rec in self.app.left_data["records"]:  
+                    if rec["test_name"] != selected_test: continue  
+                    val = row[rec["col"]] if rec["col"] < len(row) else ""  
+                    if str(val).strip() != "":  
+                        try: y_vals.append(float(val))  
+                        except ValueError: y_vals.append(None)  
+                    else: y_vals.append(None)  
+                          
+                valid_idx = [i for i in range(len(x_pins_template)) if y_vals[i] is not None]  
+                if valid_idx:  
+                    plot_x = [x_pins_template[i] for i in valid_idx]  
+                    plot_y = [y_vals[i] for i in valid_idx]  
+                    ax.plot(plot_x, plot_y, label=f"样片 {chip_no}", alpha=0.8, linewidth=1.5, marker='o', markersize=3)  
+              
+            if x_pins_template:  
+                step = max(1, len(x_pins_template) // 20)  
+                ax.set_xticks(range(0, len(x_pins_template), step))  
+                ax.set_xticklabels([x_pins_template[i] for i in range(0, len(x_pins_template), step)], rotation=45)  
+            ax.set_title(f"全局总趋势 - {selected_test}")  
+              
+            num_chips = len(self.app.left_data["sn_map"])  
+            if num_chips > 30:  
+                ncol = max(1, num_chips // 10)  
+                ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.15), fontsize='small', ncol=ncol, frameon=False)  
+                fig.tight_layout()  
+                fig.subplots_adjust(bottom=0.25)  
+            elif num_chips > 0:  
+                ax.legend(loc='center left', bbox_to_anchor=(1.02, 0.5), fontsize='small')  
+        else:  
+            data = self.get_chart_data_for_no(sheet_no)  
+            if not data:   
+                ax.text(0.5, 0.5, f"样片 {sheet_no} 无数据", ha='center', va='center')  
+                return fig  
+                  
+            x_pins, y_left, y_right, limit_h_vals, limit_l_vals = data  
+            left_nums = [v for v in y_left if v is not None]  
+            right_nums = [v for v in y_right if v is not None]  
+            has_right = len(right_nums) > 0  
+  
+            color_left = '#1f77b4'  
+            color_right = '#ff7f0e'  
+              
+            ax.plot(range(len(x_pins)), y_left, label=f"{self.name_left}", color=color_left, marker='o', markersize=4, linewidth=2)  
+            if has_right:   
+                ax.plot(range(len(x_pins)), y_right, label=f"{self.name_right}", color=color_right, marker='s', markersize=4, linewidth=2)  
+              
+            if any(v is not None for v in limit_h_vals): ax.plot(range(len(x_pins)), limit_h_vals, label="Limit H", color='red', linestyle='--', linewidth=1, alpha=0.7)  
+            if any(v is not None for v in limit_l_vals): ax.plot(range(len(x_pins)), limit_l_vals, label="Limit L", color='red', linestyle='--', linewidth=1, alpha=0.7)  
+  
+            if self.var_mean.get():  
+                target = self.cb_mean_target.get() if not self.app.is_single_mode else self.name_left  
+                if target in (self.name_left, "两者对比") and left_nums:  
+                    mean_l = np.mean(left_nums)  
+                    ax.axhline(mean_l, color=color_left, linestyle='-', linewidth=2, alpha=0.8, label=f"Mean({self.name_left}): {mean_l:.4g}")  
+                if target in (self.name_right, "两者对比") and right_nums:  
+                    mean_r = np.mean(right_nums)  
+                    ax.axhline(mean_r, color=color_right, linestyle='-', linewidth=2, alpha=0.8, label=f"Mean({self.name_right}): {mean_r:.4g}")  
+  
+            if self.var_std.get():  
+                target = self.cb_std_target.get() if not self.app.is_single_mode else self.name_left  
+                if target in (self.name_left, "两者对比") and left_nums:  
+                    mean_l, std_l = np.mean(left_nums), np.std(left_nums)  
+                    if std_l > 0:  
+                        ax.axhline(mean_l + 3*std_l, color=color_left, linestyle=':', linewidth=1.5, alpha=0.6)  
+                        ax.axhline(mean_l - 3*std_l, color=color_left, linestyle=':', linewidth=1.5, alpha=0.6)  
+                        ax.plot([], [], color=color_left, linestyle=':', linewidth=1.5, label=f"±3σ({self.name_left}): {std_l:.3g}")  
+  
+            if self.var_minmax.get():  
+                target = self.cb_minmax_target.get() if not self.app.is_single_mode else self.name_left  
+                if target in (self.name_left, "两者对比") and left_nums:  
+                    valid_idx_l = [(i, v) for i, v in enumerate(y_left) if v is not None]  
+                    if valid_idx_l:  
+                        max_i, max_v = max(valid_idx_l, key=lambda x: x[1])  
+                        min_i, min_v = min(valid_idx_l, key=lambda x: x[1])  
+                        ax.plot(max_i, max_v, marker='*', markersize=12, color='red', label=f'Max({self.name_left})')  
+                        ax.plot(min_i, min_v, marker='v', markersize=10, color='blue', label=f'Min({self.name_left})')  
+  
+            step = max(1, len(x_pins) // 20)  
+            ax.set_xticks(range(0, len(x_pins), step))  
+            ax.set_xticklabels([x_pins[i] for i in range(0, len(x_pins), step)], rotation=45)  
+            ax.set_title(f"样片 {sheet_no} - {self.cb_test.get()}")  
+              
+        ax.grid(True, linestyle='--', alpha=0.6)  
+        ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.15), ncol=5, frameon=False, fontsize=9)  
+        fig.tight_layout()  
+        return fig  
+  
+    def export_all_pdf(self):  
+        if not self.cb_test.get(): return  
+        out_path = filedialog.asksaveasfilename(  
+            title="导出所有样片趋势图", defaultextension=".pdf",  
+            initialfile=f"趋势图汇总_{self.cb_test.get()}.pdf",  
+            filetypes=[("PDF 矢量图 (多页)", "*.pdf")]  
+        )  
+        if not out_path: return  
+          
+        all_sheets = [int(s) for s in self.app.cb_sheet['values'] if str(s).isdigit()]  
+        if not all_sheets:  
+            messagebox.showwarning("提示", "没有找到有效的样片数据！", parent=self)  
+            return  
+          
+        self.btn_export.config(state=tk.DISABLED, text="正在生成...")  
+        self.lbl_sheet.config(text="正在后台生成 PDF，请稍候...")  
+        threading.Thread(target=self._do_export_thread, args=(out_path, all_sheets), daemon=True).start()  
+  
+    def _do_export_thread(self, out_path, all_sheets):  
+        try:  
+            with PdfPages(out_path) as pdf:  
+                for sheet_no in all_sheets:  
+                    fig = self._render_trend_figure(sheet_no, is_global=False)  
+                    pdf.savefig(fig)  
+                fig_global = self._render_trend_figure(None, is_global=True)  
+                pdf.savefig(fig_global)  
+            self.after(0, lambda: self._on_export_success(out_path, len(all_sheets)))  
+        except Exception as e:  
+            self.after(0, lambda: self._on_export_error(str(e)))  
+  
+    def _on_export_success(self, out_path, count):  
+        self.lbl_sheet.config(text="当前样片：")  
+        self.btn_export.config(state=tk.NORMAL, text="📥 导出全部样片PDF")  
+        messagebox.showinfo("导出成功", f"已成功导出 {count} 颗样片及总趋势图至：\n{out_path}\n\n可以直接打印或插入PPT！", parent=self)  
+  
+    def _on_export_error(self, err_msg):  
+        self.lbl_sheet.config(text="当前样片：")  
+        self.btn_export.config(state=tk.NORMAL, text="📥 导出全部样片PDF")  
+        messagebox.showerror("导出失败", f"生成 PDF 时发生错误：\n{err_msg}", parent=self)  
+  
+  
+# ================= 主应用 =================  
+class ATECorrelationApp:  
+    def __init__(self, root):  
+        self.root = root  
+        self.root.title("Chroma_CsvAnalyzer 数据分析工具")  
+        self.root.geometry("1400x900")  
+        try: self.root.state('zoomed')  
+        except: pass  
+          
+        self.root.option_add('*Font', '{Microsoft YaHei UI} 10')  
+        style = ttk.Style()  
+        style.theme_use('vista' if os.name == 'nt' else 'clam')  
+        style.configure('TLabel', font=('Microsoft YaHei UI', 10))  
+        style.configure('TButton', font=('Microsoft YaHei UI', 10), padding=5)  
+        style.configure('TLabelframe.Label', font=('Microsoft YaHei UI', 10, 'bold'), foreground='#333')  
+        style.configure('Treeview.Heading', font=('Microsoft YaHei UI', 10, 'bold'), padding=5)  
+        style.configure('Treeview', font=('Microsoft YaHei UI', 10), rowheight=28)  
+        style.configure('TNotebook.Tab', font=('Microsoft YaHei UI', 10, 'bold'), padding=(15, 5))  
+          
+        self.chart_win = None  
+        self.left_csv_path = self.right_csv_path = None  
+        self.left_data = self.right_data = None  
+        self.start_no = self.end_no = None  
+        self.stats_cache = {}  
+        self.global_pearson_cache = {}  
+        self.is_single_mode = False  
+        self.current_tab_idx = 0  
+  
+        self.btn_parse_corr = self.btn_parse_single = None  
+        self.btn_chart_corr = self.btn_chart_single = None  
+        self.btn_save_corr = self.btn_save_single = None  
+  
+        self.cache_corr = {}  
+        self.cache_single = {}  
+  
+        self.csv_var_left, self.csv_var_right = tk.StringVar(), tk.StringVar()  
+        self.start_var, self.end_var = tk.StringVar(), tk.StringVar()  
+        self.left_site_var, self.right_site_var = tk.StringVar(value=""), tk.StringVar(value="")  
+        self.machine_left_var, self.machine_right_var = tk.StringVar(value=""), tk.StringVar(value="")  
+        self.preview_sheet_var = tk.StringVar()  
+          
+        self.opt_stats = tk.BooleanVar(value=False)  
+        self.opt_cp_cpk = tk.BooleanVar(value=False)  
+        self.opt_pearson = tk.BooleanVar(value=False)  
+  
+        self.setup_ui()  
+  
+    def setup_ui(self):  
+        self.root.rowconfigure(0, weight=1)  
+        self.root.rowconfigure(1, weight=0)   
+        self.root.columnconfigure(0, weight=1)  
+  
+        main_frame = ttk.Frame(self.root, padding=(15, 15, 15, 5))  
+        main_frame.grid(row=0, column=0, sticky="nsew")  
+        main_frame.columnconfigure(1, weight=1)  
+        main_frame.rowconfigure(0, weight=1)  
+  
+        left_panel = ttk.Frame(main_frame)   
+        left_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 15))  
+  
+        self.notebook_left = ttk.Notebook(left_panel)  
+        self.notebook_left.pack(fill=tk.BOTH, expand=True)  
+        self.notebook_left.bind("<<NotebookTabChanged>>", self.on_tab_changed)  
+          
+        self.tab_corr = ttk.Frame(self.notebook_left, padding=(10, 5))  
+        self.notebook_left.add(self.tab_corr, text="🎯 双机台对比")  
+        self.build_correlation_ui(self.tab_corr)  
+          
+        self.tab_single = ttk.Frame(self.notebook_left, padding=(10, 5))  
+        self.notebook_left.add(self.tab_single, text="📊 单机台分析")  
+        self.build_single_data_ui(self.tab_single)  
+  
+        right_panel = ttk.Frame(main_frame)  
+        right_panel.grid(row=0, column=1, sticky="nsew")  
+        right_panel.rowconfigure(2, weight=1); right_panel.columnconfigure(0, weight=1)  
+  
+        self.lbl_match_status = tk.Label(right_panel, text="等待解析...", bg="#F0F4F8", fg="#333", anchor="w", justify=tk.LEFT, padx=15, pady=10, relief="flat", font=("Microsoft YaHei UI", 10, "bold"))  
+        self.lbl_match_status.grid(row=0, column=0, sticky="ew", pady=(0, 10))  
+  
+        frm_toolbar = ttk.Frame(right_panel); frm_toolbar.grid(row=1, column=0, sticky="ew", pady=(0, 10))  
+        ttk.Label(frm_toolbar, text="当前查看样片:", font=("Microsoft YaHei UI", 10, "bold")).pack(side=tk.LEFT)  
+        self.cb_sheet = ttk.Combobox(frm_toolbar, textvariable=self.preview_sheet_var, state="readonly", width=10)  
+        self.cb_sheet.pack(side=tk.LEFT, padx=(10, 0))  
+        self.cb_sheet.bind("<<ComboboxSelected>>", self.on_preview_sheet_change)  
+  
+        frm_tree = ttk.Frame(right_panel); frm_tree.grid(row=2, column=0, sticky="nsew")  
+          
+        self.cols = ("Test No", "Test Name", "Pin Name", "Limit H", "Limit L", "Unit", "Measure", "机台B", "delta mean", "Pearson", "Mean", "Min", "Max", "Std.V", "Cp", "Cpk")  
+        self.tree = ttk.Treeview(frm_tree, columns=self.cols, show="headings")  
+        widths = {"Test No": 70, "Test Name": 200, "Pin Name": 90, "Limit H": 80, "Limit L": 80, "Unit": 60, "Measure": 100, "机台B": 100, "delta mean": 90, "Pearson": 80, "Mean": 80, "Min": 80, "Max": 80, "Std.V": 80, "Cp": 60, "Cpk": 60}  
+          
+        for col in self.cols:  
+            self.tree.heading(col, text=col)  
+            self.tree.column(col, width=widths[col], minwidth=widths[col], stretch=tk.YES, anchor="center")  
+  
+        self.tree.tag_configure('evenrow', background='#FFFFFF')  
+        self.tree.tag_configure('oddrow', background='#F7F9FC')  
+        self.tree.tag_configure('missing_match', background='#FFCDD2', foreground='#B71C1C')  
+        self.tree.tag_configure('corr_red', background='#FFCDD2', foreground='#B71C1C')  
+        self.tree.tag_configure('corr_yellow', background='#FFF9C4', foreground='#F57F17')  
+        self.tree.tag_configure('sigma_3', background='#FFD2D2', foreground='#D8000C')  
+  
+        scroll_y = ttk.Scrollbar(frm_tree, orient="vertical", command=self.tree.yview)  
+        scroll_x = ttk.Scrollbar(frm_tree, orient="horizontal", command=self.tree.xview)  
+        self.tree.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)  
+        self.tree.grid(row=0, column=0, sticky="nsew")  
+        scroll_y.grid(row=0, column=1, sticky="ns")  
+        scroll_x.grid(row=1, column=0, sticky="ew")  
+        frm_tree.rowconfigure(0, weight=1); frm_tree.columnconfigure(0, weight=1)  
+  
+        frm_log = ttk.LabelFrame(self.root, text=" 运行日志 ", padding=10)  
+        frm_log.grid(row=1, column=0, sticky="ew", padx=15, pady=(5, 15))  
+        self.log_text = tk.Text(frm_log, height=6, wrap="word", font=("Consolas", 9), bg="#FAFAFA", fg="#333", relief="flat")  
+        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)  
+        scroll_log = ttk.Scrollbar(frm_log, orient="vertical", command=self.log_text.yview)  
+        scroll_log.pack(side=tk.RIGHT, fill=tk.Y)  
+        self.log_text.configure(yscrollcommand=scroll_log.set)  
+  
+        self.on_tab_changed(None)  
+  
+    def save_current_state(self, mode):  
+        state = {  
+            "left_csv": self.left_csv_path, "right_csv": self.right_csv_path,  
+            "left_data": self.left_data, "right_data": self.right_data,  
+            "stats_cache": self.stats_cache, "global_pearson_cache": self.global_pearson_cache,  
+            "start_no": self.start_no, "end_no": self.end_no,  
+            "machine_left": self.machine_left_var.get(), "machine_right": self.machine_right_var.get(),  
+            "left_site": self.left_site_var.get(), "right_site": self.right_site_var.get(),  
+            "start_str": self.start_var.get(), "end_str": self.end_var.get(),  
+            "sheets": self.cb_sheet['values'], "current_sheet": self.preview_sheet_var.get()  
+        }  
+        if mode == "corr": self.cache_corr = state  
+        else: self.cache_single = state  
+  
+    def restore_state(self, mode):  
+        state = self.cache_corr if mode == "corr" else self.cache_single  
+        if not state: state = {}  
+  
+        self.left_csv_path = state.get("left_csv")  
+        self.right_csv_path = state.get("right_csv")  
+        self.left_data = state.get("left_data")  
+        self.right_data = state.get("right_data")  
+        self.stats_cache = state.get("stats_cache", {})  
+        self.global_pearson_cache = state.get("global_pearson_cache", {})  
+        self.start_no = state.get("start_no")  
+        self.end_no = state.get("end_no")  
+          
+        self.csv_var_left.set(self.left_csv_path or "")  
+        self.csv_var_right.set(self.right_csv_path or "")  
+        self.machine_left_var.set(state.get("machine_left", ""))  
+        self.machine_right_var.set(state.get("machine_right", ""))  
+        self.left_site_var.set(state.get("left_site", ""))  
+        self.right_site_var.set(state.get("right_site", ""))  
+        self.start_var.set(state.get("start_str", ""))  
+        self.end_var.set(state.get("end_str", ""))  
+  
+        self.tree.delete(*self.tree.get_children())  
+        sheets = state.get("sheets", [])  
+        self.cb_sheet.configure(values=sheets)  
+          
+        if self.left_data:  
+            self.lbl_match_status.config(text="✅ 已恢复历史解析数据。", bg="#D4EDDA", fg="#155724")  
+            if self.btn_chart: self.btn_chart.configure(state=tk.NORMAL)  
+            if self.btn_save: self.btn_save.configure(state=tk.NORMAL)  
+            if self.btn_parse: self.btn_parse.configure(state=tk.NORMAL)  
+              
+            curr = state.get("current_sheet")  
+            if curr and curr in sheets:  
+                self.preview_sheet_var.set(curr)  
+                if curr != "GLOBAL":  
+                    self.update_treeview(int(curr))  
+            elif sheets:  
+                self.preview_sheet_var.set(sheets[0])  
+                self.update_treeview(int(sheets[0]))  
+        else:  
+            self.lbl_match_status.config(text="等待解析...", bg="#F0F4F8", fg="#333")  
+            self.cb_sheet.set('')  
+            self.preview_sheet_var.set('')  
+            if self.btn_chart: self.btn_chart.configure(state=tk.DISABLED)  
+            if self.btn_save: self.btn_save.configure(state=tk.DISABLED)  
+            if self.btn_parse: self.btn_parse.configure(state=tk.NORMAL)  
+  
+    def on_tab_changed(self, event):  
+        idx = self.notebook_left.index(self.notebook_left.select())  
+        if idx == self.current_tab_idx and event is not None: return  
+          
+        if event is not None:  
+            old_mode = "single" if self.is_single_mode else "corr"  
+            self.save_current_state(old_mode)  
+  
+        self.current_tab_idx = idx  
+        self.is_single_mode = (idx == 1)  
+          
+        if self.is_single_mode:  
+            self.btn_parse = self.btn_parse_single  
+            self.btn_chart = self.btn_chart_single  
+            self.btn_save = self.btn_save_single  
+        else:  
+            self.btn_parse = self.btn_parse_corr  
+            self.btn_chart = self.btn_chart_corr  
+            self.btn_save = self.btn_save_corr  
+  
+        target_mode = "single" if self.is_single_mode else "corr"  
+        self.restore_state(target_mode)  
+          
+        self.log_text.delete("1.0", tk.END)  
+        self.log(f"已切换至【{'单机台分析' if self.is_single_mode else '双机台对比'}】模式。")  
+          
+        if self.is_single_mode:  
+            self.tree.heading("Measure", text="Measure")  
+            self.tree.heading("机台B", text="")  
+            self.tree.heading("delta mean", text="")  
+            self.tree.heading("Pearson", text="")  
+            self.tree.column("机台B", width=0, stretch=tk.NO)  
+            self.tree.column("delta mean", width=0, stretch=tk.NO)  
+            self.tree.column("Pearson", width=0, stretch=tk.NO)  
+        else:  
+            self.tree.heading("Measure", text=self.machine_left_var.get() or "机台A")  
+            self.tree.heading("机台B", text=self.machine_right_var.get() or "机台B")  
+            self.tree.heading("delta mean", text="delta mean")  
+            self.tree.column("机台B", width=100, stretch=tk.YES)  
+            self.tree.column("delta mean", width=90, stretch=tk.YES)  
+            self.toggle_pearson_col()  
+  
+    def build_correlation_ui(self, parent):  
+        frm_a = ttk.LabelFrame(parent, text=" A 机台 (待测) ", padding=(10, 5))  
+        frm_a.pack(fill=tk.X, pady=(0, 10))  
+        ttk.Label(frm_a, text="数据文件:").pack(anchor="w", pady=(0, 2))  
+          
+        f_a_file = ttk.Frame(frm_a)  
+        f_a_file.pack(fill=tk.X, pady=(0, 5))  
+        ttk.Entry(f_a_file, textvariable=self.csv_var_left, state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True)  
+        ttk.Button(f_a_file, text="📂", command=self.choose_left_csv, width=3).pack(side=tk.LEFT, padx=(5, 0))  
+        ttk.Button(f_a_file, text="🗑️", command=self.clear_left_data, width=3).pack(side=tk.LEFT, padx=(2, 0))  
+  
+        f_a_info = ttk.Frame(frm_a); f_a_info.pack(fill=tk.X)  
+        ttk.Label(f_a_info, text="机台型号:").pack(side=tk.LEFT)  
+        ttk.Entry(f_a_info, textvariable=self.machine_left_var, width=10).pack(side=tk.LEFT, padx=(5, 15))  
+        ttk.Label(f_a_info, text="Site数:").pack(side=tk.LEFT)  
+        ttk.Entry(f_a_info, textvariable=self.left_site_var, width=6).pack(side=tk.LEFT, padx=(5, 0))  
+  
+        self.frm_b = ttk.LabelFrame(parent, text=" B 机台 (Golden) ", padding=(10, 5))  
+        self.frm_b.pack(fill=tk.X, pady=(0, 10))  
+        ttk.Label(self.frm_b, text="数据文件:").pack(anchor="w", pady=(0, 2))  
+          
+        f_b_file = ttk.Frame(self.frm_b)  
+        f_b_file.pack(fill=tk.X, pady=(0, 5))  
+        self.entry_b_file = ttk.Entry(f_b_file, textvariable=self.csv_var_right, state="readonly")  
+        self.entry_b_file.pack(side=tk.LEFT, fill=tk.X, expand=True)  
+        self.btn_b_browse = ttk.Button(f_b_file, text="📂", command=self.choose_right_csv, width=3)  
+        self.btn_b_browse.pack(side=tk.LEFT, padx=(5, 0))  
+        self.btn_b_clear = ttk.Button(f_b_file, text="🗑️", command=self.clear_right_data, width=3)  
+        self.btn_b_clear.pack(side=tk.LEFT, padx=(2, 0))  
+          
+        f_b_info = ttk.Frame(self.frm_b); f_b_info.pack(fill=tk.X)  
+        ttk.Label(f_b_info, text="机台型号:").pack(side=tk.LEFT)  
+        self.entry_b_model = ttk.Entry(f_b_info, textvariable=self.machine_right_var, width=10)  
+        self.entry_b_model.pack(side=tk.LEFT, padx=(5, 15))  
+        ttk.Label(f_b_info, text="Site数:").pack(side=tk.LEFT)  
+        self.entry_b_site = ttk.Entry(f_b_info, textvariable=self.right_site_var, width=6)  
+        self.entry_b_site.pack(side=tk.LEFT, padx=(5, 0))  
+  
+        self.build_common_controls(parent, is_single=False)  
+  
+    def build_single_data_ui(self, parent):  
+        frm_a = ttk.LabelFrame(parent, text=" 主数据文件 (待分析) ", padding=(10, 5))  
+        frm_a.pack(fill=tk.X, pady=(0, 10))  
+        ttk.Label(frm_a, text="数据文件:").pack(anchor="w", pady=(0, 2))  
+          
+        f_a_file = ttk.Frame(frm_a)  
+        f_a_file.pack(fill=tk.X, pady=(0, 5))  
+        ttk.Entry(f_a_file, textvariable=self.csv_var_left, state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True)  
+        ttk.Button(f_a_file, text="📂", command=self.choose_left_csv, width=3).pack(side=tk.LEFT, padx=(5, 0))  
+        ttk.Button(f_a_file, text="🗑️", command=self.clear_left_data, width=3).pack(side=tk.LEFT, padx=(2, 0))  
+          
+        f_a_info = ttk.Frame(frm_a); f_a_info.pack(fill=tk.X)  
+        ttk.Label(f_a_info, text="机台型号:").pack(side=tk.LEFT)  
+        ttk.Entry(f_a_info, textvariable=self.machine_left_var, width=10).pack(side=tk.LEFT, padx=(5, 15))  
+        ttk.Label(f_a_info, text="Site数:").pack(side=tk.LEFT)  
+        ttk.Entry(f_a_info, textvariable=self.left_site_var, width=6).pack(side=tk.LEFT, padx=(5, 0))  
+  
+        self.build_common_controls(parent, is_single=True)  
+  
+    def clear_left_data(self):  
+        self.csv_var_left.set("")  
+        self.left_csv_path = None  
+        self.machine_left_var.set("")  
+        self.left_site_var.set("")  
+        self.left_data = None  
+          
+        self.tree.delete(*self.tree.get_children())  
+        self.cb_sheet.configure(values=[])  
+        self.preview_sheet_var.set("")  
+          
+        if self.btn_chart: self.btn_chart.configure(state=tk.DISABLED)  
+        if self.btn_save: self.btn_save.configure(state=tk.DISABLED)  
+        self.lbl_match_status.config(text="已清除 A 机台数据。", bg="#F0F4F8", fg="#333")  
+        self.log("已清除 A 机台数据。")  
+          
+        if self.is_single_mode: self.save_current_state("single")  
+        else: self.save_current_state("corr")  
+  
+    def clear_right_data(self):  
+        self.csv_var_right.set("")  
+        self.right_csv_path = None  
+        self.machine_right_var.set("")  
+        self.right_site_var.set("")  
+        self.right_data = None  
+          
+        self.clear_left_data()  
+        self.lbl_match_status.config(text="已清除 B 机台数据，请重新导入。", bg="#F0F4F8", fg="#333")  
+        self.log("已清除 B 机台数据，为保证数据一致，A 机台也已清空，请重新解析。")  
+  
+    def build_common_controls(self, parent, is_single):  
+        frm_ctrl = ttk.LabelFrame(parent, text=" 参数与操作 ", padding=(10, 5))  
+        frm_ctrl.pack(fill=tk.X, pady=(0, 0))  
+          
+        f_ctrl_range = ttk.Frame(frm_ctrl); f_ctrl_range.pack(fill=tk.X, pady=(2, 5))  
+        ttk.Label(f_ctrl_range, text="样片范围: ").pack(side=tk.LEFT)  
+        ttk.Entry(f_ctrl_range, textvariable=self.start_var, width=6, justify="center").pack(side=tk.LEFT, padx=(5, 5))  
+        ttk.Label(f_ctrl_range, text="~").pack(side=tk.LEFT)  
+        ttk.Entry(f_ctrl_range, textvariable=self.end_var, width=6, justify="center").pack(side=tk.LEFT, padx=(5, 0))  
+  
+        frm_opts = ttk.Frame(frm_ctrl); frm_opts.pack(fill=tk.X, pady=(2, 5))  
+          
+        cb_stats = ttk.Checkbutton(frm_opts, text="导出基础统计 (Mean/Min/Max/Std)", variable=self.opt_stats)  
+        cb_stats.pack(anchor="w", pady=1)  
+        ToolTip(cb_stats, "勾选后，将在表格和 Excel 中导出基于【待测机台(A机台)】当前批次所有芯片计算的：\n平均值(Mean)、最小值(Min)、最大值(Max)、标准差(Std.V)")  
+          
+        cb_cp_cpk = ttk.Checkbutton(frm_opts, text="导出制程能力 (Cp/Cpk)", variable=self.opt_cp_cpk)  
+        cb_cp_cpk.pack(anchor="w", pady=1)  
+        ToolTip(cb_cp_cpk, "勾选后，将导出基于【待测机台(A机台)】当前批次数据和上下限计算出的\n制程能力指数(Cp)和制程性能指数(Cpk)")  
+          
+        if not is_single:  
+            cb_pearson = ttk.Checkbutton(frm_opts, text="导出 Pearson 相关系数", variable=self.opt_pearson, command=self.toggle_pearson_col)  
+            cb_pearson.pack(anchor="w", pady=1)  
+            ToolTip(cb_pearson, "勾选后，将导出两台机台在同一样片、同一测试项上的\n线性相关系数 (1 代表完全正相关，0 代表不相关)")  
+  
+        btn_parse = ttk.Button(frm_ctrl, text="🔍 开始解析分析", command=lambda: self.run_parse_thread(is_single))  
+        btn_parse.pack(fill=tk.X, pady=(5, 2))  
+          
+        btn_chart = ttk.Button(frm_ctrl, text="📊 深度分析看板", command=self.open_chart_window, state=tk.DISABLED)  
+        btn_chart.pack(fill=tk.X, pady=2)  
+          
+        btn_save = ttk.Button(frm_ctrl, text="💾 导出汇总 Excel", command=self.run_save_thread, state=tk.DISABLED)  
+        btn_save.pack(fill=tk.X, pady=2)  
+  
+        if is_single:  
+            self.btn_parse_single = btn_parse  
+            self.btn_chart_single = btn_chart  
+            self.btn_save_single = btn_save  
+        else:  
+            self.btn_parse_corr = btn_parse  
+            self.btn_chart_corr = btn_chart  
+            self.btn_save_corr = btn_save  
+  
+    def log(self, msg):  
+        self.root.after(0, lambda: (self.log_text.insert(tk.END, str(msg) + "\n"), self.log_text.see(tk.END)))  
+  
+    def toggle_pearson_col(self):  
+        if self.opt_pearson.get() and not self.is_single_mode:  
+            self.tree.heading("Pearson", text="Pearson")  
+            self.tree.column("Pearson", width=80, minwidth=80, stretch=tk.YES)  
+        else:  
+            self.tree.heading("Pearson", text="")  
+            self.tree.column("Pearson", width=0, stretch=tk.NO)  
+  
+    def choose_left_csv(self):  
+        path = filedialog.askopenfilename(title="选择参考 CSV", filetypes=[("CSV 文件", "*.csv")])  
+        if path:  
+            self.csv_var_left.set(path)  
+            self.left_csv_path = path  
+            self.auto_fill_range(path, is_left=True)  
+            try:  
+                rows = read_csv_rows(path)  
+                model = detect_machine_model(rows, path)  
+                if model: self.machine_left_var.set(model)  
+                _, _, sc_set, _, _, _, _ = parse_test_csv(rows, int(self.start_var.get().strip() or 1), self.log)  
+                sc = len(sc_set) if sc_set else 1  
+                self.left_site_var.set(str(sc))  
+                self.log(f"自动识别左侧：机台 {model if model else '未知'}, Site数 {sc}")  
+            except Exception as e: self.log(f"自动解析左侧参数出错: {e}")  
+  
+    def choose_right_csv(self):  
+        path = filedialog.askopenfilename(title="选择对比 CSV", filetypes=[("CSV 文件", "*.csv")])  
+        if path:  
+            self.csv_var_right.set(path)  
+            self.right_csv_path = path  
+            self.auto_fill_range(path, is_left=False)  
+            try:  
+                rows = read_csv_rows(path)  
+                model = detect_machine_model(rows, path)  
+                if model: self.machine_right_var.set(model)  
+                _, _, sc_set, _, _, _, _ = parse_test_csv(rows, int(self.start_var.get().strip() or 1), self.log)  
+                sc = len(sc_set) if sc_set else 1  
+                self.right_site_var.set(str(sc))  
+                self.log(f"自动识别右侧：机台 {model if model else '未知'}, Site数 {sc}")  
+            except Exception as e: self.log(f"自动解析右侧参数出错: {e}")  
+  
+    def auto_fill_range(self, csv_path, is_left=True):  
+        name = os.path.basename(csv_path)  
+        m = re.search(r"#\s*(\d+)\s*[-_~]\s*(\d+)", name) or re.search(r"(?<!\d)(\d+)\s*[-_~]\s*(\d+)", name)  
+        if m:  
+            start_val, end_val = m.group(1), m.group(2)  
+            self.start_var.set(start_val); self.end_var.set(end_val)  
+            self.log(f"从文件名自动解析样片范围：{start_val} - {end_val}")  
+            return int(start_val), int(end_val)  
+        else:  
+            self.log(f"未能从文件名识别样片编号，请手动填写范围。")  
+            if not self.start_var.get() and is_left:  
+                self.start_var.set("1"); self.end_var.set("1")  
+            return None  
+  
+    def run_parse_thread(self, is_single):  
+        self.is_single_mode = is_single  
+        self.btn_parse.configure(state=tk.DISABLED)   
+        self.btn_chart.configure(state=tk.DISABLED)  
+        self.btn_save.configure(state=tk.DISABLED)  
+        self.lbl_match_status.config(text="正在解析并匹配数据...", bg="#FFF3CD", fg="#856404")  
+        threading.Thread(target=self.do_parse, daemon=True).start()  
+  
+    def do_parse(self):  
+        try:  
+            is_single = self.is_single_mode  
+            if not self.left_csv_path: raise ValueError("请确保 A 机台 (或主数据) 的 CSV 文件已选择！")  
+            if not is_single and not self.right_csv_path: raise ValueError("双机台对比模式需要提供 B 机台文件！")  
+  
+            if not self.start_var.get().strip() or not self.end_var.get().strip(): raise ValueError("请确保起始/结束样片编号填写！")  
+            self.start_no = int(self.start_var.get().strip())  
+            self.end_no = int(self.end_var.get().strip())  
+            expected_chips = self.end_no - self.start_no + 1  
+  
+            self.log("解析主数据...")  
+            left_rows = read_csv_rows(self.left_csv_path)  
+            left_records, left_data, l_site_set, l_bin, l_sn, l_site_col, _ = parse_test_csv(left_rows, self.start_no, self.log, expected_chips)  
+            l_sc = len(l_site_set) if l_site_set else 1  
+              
+            need_config = False  
+            if l_sn == -1:  
+                if len(left_data) > expected_chips:  
+                    need_config = True  
+                elif expected_chips > 1 and l_sc > 1:  
+                    need_config = True  
+              
+            if need_config:  
+                default_loop = len(left_data) // (expected_chips * l_sc) if expected_chips * l_sc > 0 else 1  
+                if default_loop <= 0: default_loop = 1  
+                  
+                dlg = DataStructDialog(self.root, len(left_data), expected_chips, l_sc, default_loop)  
+                dlg.start_no = self.start_no  
+                self.root.wait_window(dlg)  
+                if not dlg.result_loop: return  
+                  
+                loop_count = dlg.result_loop  
+                do_avg = dlg.result_avg  
+                  
+                l_sn_map = {}  
+                groups = expected_chips // l_sc  
+                rows_per_group = l_sc * loop_count  
+                  
+                for g in range(groups):  
+                    start_idx = g * rows_per_group  
+                    for s in range(l_sc):  
+                        row_idx = start_idx + s  
+                        if row_idx < len(left_data):  
+                            chip_no = self.start_no + g * l_sc + s  
+                            if do_avg:  
+                                group_data = []  
+                                for l in range(loop_count):  
+                                    idx = start_idx + l * l_sc + s  
+                                    if idx < len(left_data): group_data.append(left_data[idx])  
+                                l_sn_map[chip_no] = [self.average_rows(group_data)]  
+                            else:  
+                                l_sn_map[chip_no] = [left_data[row_idx]]  
+                  
+                self.log(f"已根据手动配置完成数据切分（Loop={loop_count}，求平均={do_avg}）。")  
+            else:  
+                l_sn_map = {}  
+                for r in left_data:  
+                    sn_val = str(r[l_sn]).strip()  
+                    if sn_val.isdigit():  
+                        chip_no = int(sn_val)  
+                        if chip_no not in l_sn_map: l_sn_map[chip_no] = []  
+                        l_sn_map[chip_no].append(r)  
+                  
+                max_repeats = max((len(v) for v in l_sn_map.values()), default=1)  
+                if max_repeats > 1:  
+                    if messagebox.askyesno("检测到多次测试", f"检测到有的芯片存在 {max_repeats} 次测试。是否计算每颗样片的平均值？", parent=self.root):  
+                        for chip_no in l_sn_map:  
+                            l_sn_map[chip_no] = [self.average_rows(l_sn_map[chip_no])]  
+                    else:  
+                        for chip_no in l_sn_map:  
+                            l_sn_map[chip_no] = [l_sn_map[chip_no][0]]  
+              
+            sorted_vals = [rows for k, rows in sorted(l_sn_map.items())]  
+            new_l_sn_map = {}  
+            for i, rows in enumerate(sorted_vals):  
+                if i < expected_chips:  
+                    new_l_sn_map[self.start_no + i] = rows  
+            l_sn_map = new_l_sn_map  
+  
+            right_records, right_data = [], []  
+            r_sn_map = {}  
+            if not is_single:  
+                self.log("解析 B 机台数据...")  
+                right_rows = read_csv_rows(self.right_csv_path)  
+                right_records, right_data, r_site_set, r_bin, r_sn, r_site_col, _ = parse_test_csv(right_rows, self.start_no, self.log, expected_chips)  
+                  
+                if r_sn != -1:  
+                    for r in right_data:  
+                        sn_val = str(r[r_sn]).strip()  
+                        if sn_val.isdigit():  
+                            chip_no = int(sn_val)  
+                            if chip_no not in r_sn_map: r_sn_map[chip_no] = []  
+                            r_sn_map[chip_no].append(r)  
+                              
+                    max_r_repeats = max((len(v) for v in r_sn_map.values()), default=1)  
+                    if max_r_repeats > 1:  
+                        if messagebox.askyesno("检测到多次测试", f"B机台检测到 {max_r_repeats} 次 Loop。是否计算平均值？", parent=self.root):  
+                            for chip_no in r_sn_map:  
+                                r_sn_map[chip_no] = [self.average_rows(r_sn_map[chip_no])]  
+                        else:  
+                            for chip_no in r_sn_map:  
+                                r_sn_map[chip_no] = [r_sn_map[chip_no][0]]  
+                  
+                sorted_r_vals = [rows for k, rows in sorted(r_sn_map.items())]  
+                new_r_sn_map = {}  
+                for i, rows in enumerate(sorted_r_vals):  
+                    if i < expected_chips:  
+                        new_r_sn_map[self.start_no + i] = rows  
+                r_sn_map = new_r_sn_map  
+  
+            right_map_exact, right_map_num, right_map_test = {}, {}, {}  
+            if not is_single:  
+                for rec in right_records:  
+                    tn, pn = norm_name(rec["test_name"]), norm_name(rec["pin_name"])  
+                    right_map_exact[(tn, pn)] = rec  
+                    num = extract_num(pn)  
+                    if num: right_map_num[(tn, num)] = rec  
+                    if tn not in right_map_test: right_map_test[tn] = []  
+                    right_map_test[tn].append(rec)  
+  
+            self.left_data = {"records": left_records, "rows": left_data, "sn_map": l_sn_map, "start_no": self.start_no}  
+            self.right_data = {"rows": right_data, "map_exact": right_map_exact, "map_num": right_map_num, "map_test": right_map_test, "sn_map": r_sn_map, "start_no": self.start_no} if not is_single else None  
+  
+            self.stats_cache = {}  
+            if self.opt_stats.get() or self.opt_cp_cpk.get():  
+                source_name = self.machine_left_var.get() or "待测机台(A机台)"  
+                self.log(f"[{source_name}] 正在基于全批次 {len(l_sn_map)} 颗芯片的数据计算 Mean/Min/Max/Std/Cp/Cpk...")  
+                for rec in left_records:  
+                    tn, pn = norm_name(rec["test_name"]), norm_name(rec["pin_name"])  
+                    vals = []  
+                    for chip_no, chip_rows in l_sn_map.items():  
+                        for r in chip_rows:  
+                            if rec["col"] < len(r):  
+                                v = safe_float(r[rec["col"]])  
+                                if isinstance(v, (int, float)): vals.append(v)  
+                    self.stats_cache[(tn, pn)] = calc_stats(vals, safe_float(rec["limit_l"]), safe_float(rec["limit_h"]))  
+  
+            self.global_pearson_cache = {}  
+            if not is_single and self.opt_pearson.get():  
+                for rec in left_records:  
+                    tn, pn = norm_name(rec["test_name"]), norm_name(rec["pin_name"])  
+                    x_vals, y_vals = [], []  
+                    for chip_no, chip_rows in l_sn_map.items():  
+                        l_row = chip_rows[0]  
+                        r_rows = r_sn_map.get(chip_no, [])  
+                        r_row = r_rows[0] if r_rows else None  
+                        if l_row and r_row:  
+                            matched_rec = None  
+                            if (tn, pn) in right_map_exact: matched_rec = right_map_exact[(tn, pn)]  
+                            else:  
+                                num = extract_num(pn)  
+                                if num and (tn, num) in right_map_num: matched_rec = right_map_num[(tn, num)]  
+                                elif tn in right_map_test and right_map_test[tn]:  
+                                    matched_rec = right_map_test[tn][0]  
+                              
+                            if matched_rec and rec["col"] < len(l_row) and matched_rec["col"] < len(r_row):  
+                                v_l = safe_float(l_row[rec["col"]])  
+                                v_r = safe_float(r_row[matched_rec["col"]])  
+                                if isinstance(v_l, (int, float)) and isinstance(v_r, (int, float)):  
+                                    x_vals.append(v_l)  
+                                    y_vals.append(v_r)  
+                    if len(x_vals) >= 2:  
+                        self.global_pearson_cache[(tn, pn)] = calc_pearson(x_vals, y_vals)  
+  
+            if is_single:  
+                self.lbl_match_status.config(text="✅ 单文件分析模式加载成功。", bg="#D4EDDA", fg="#155724")  
+            else:  
+                self.lbl_match_status.config(text="✅ 双机台数据匹配完成。", bg="#D4EDDA", fg="#155724")  
+  
+            if is_single:  
+                self.tree.heading("Measure", text="Measure")  
+                self.tree.heading("机台B", text="")  
+                self.tree.heading("delta mean", text="")  
+                self.tree.heading("Pearson", text="")  
+                self.tree.column("机台B", width=0, stretch=tk.NO)  
+                self.tree.column("delta mean", width=0, stretch=tk.NO)  
+                self.tree.column("Pearson", width=0, stretch=tk.NO)  
+            else:  
+                self.tree.heading("Measure", text=self.machine_left_var.get() or "机台A")  
+                self.tree.heading("机台B", text=self.machine_right_var.get() or "机台B")  
+                self.tree.heading("delta mean", text="delta mean")  
+                self.tree.column("机台B", width=100, stretch=tk.YES)  
+                self.tree.column("delta mean", width=90, stretch=tk.YES)  
+                self.toggle_pearson_col()  
+  
+            sheet_list = [str(i) for i in range(self.start_no, self.end_no + 1)]  
+            self.root.after(0, lambda: self.cb_sheet.configure(values=sheet_list))  
+            self.preview_sheet_var.set(sheet_list[0])  
+            self.root.after(0, lambda: self.update_treeview(int(sheet_list[0])))  
+  
+        except Exception as e:  
+            self.log(f"错误：{repr(e)}")  
+            self.root.after(0, lambda: self.lbl_match_status.config(text=f"解析出错: {str(e)}", bg="#F8D7DA", fg="#721C24"))  
+            self.root.after(0, lambda: messagebox.showerror("错误", str(e), parent=self.root))  
+        finally:  
+            self.root.after(0, lambda: self.btn_parse.configure(state=tk.NORMAL))  
+            if self.left_data is not None:  
+                self.root.after(0, lambda: self.btn_save.configure(state=tk.NORMAL))  
+                self.root.after(0, lambda: self.btn_chart.configure(state=tk.NORMAL))  
+  
+    def average_rows(self, rows):  
+        if not rows: return []  
+        max_cols = max(len(r) for r in rows)  
+        new_row = []  
+        for c in range(max_cols):  
+            vals = []  
+            non_num_val = ""  
+            for r in rows:  
+                if c < len(r):  
+                    v = str(r[c]).strip()  
+                    if v:  
+                        try: vals.append(float(v))  
+                        except ValueError:  
+                            if not non_num_val: non_num_val = v  
+            if vals: new_row.append(f"{sum(vals)/len(vals):.6g}")  
+            else: new_row.append(non_num_val)  
+        return new_row  
+  
+    def on_preview_sheet_change(self, event=None):  
+        no_str = self.preview_sheet_var.get()  
+        if no_str == "GLOBAL":  
+            self.tree.delete(*self.tree.get_children())  
+            if self.chart_win and self.chart_win.winfo_exists(): self.chart_win.update_charts()  
+            return  
+        if no_str: self.update_treeview(int(no_str))  
+  
+    def update_treeview(self, no):  
+        self.tree.delete(*self.tree.get_children())  
+        is_single = self.is_single_mode  
+        if not self.left_data: return  
+          
+        l_records = self.left_data["records"]  
+          
+        l_rows = self.left_data["sn_map"].get(no, [])  
+        l_row = l_rows[0] if l_rows else None  
+        r_rows = self.right_data["sn_map"].get(no, []) if not is_single and self.right_data else []  
+        r_row = r_rows[0] if r_rows else None  
+          
+        left_test_count = {}  
+          
+        for i, rec in enumerate(l_records):  
+            r_idx = i + 2  
+            j = rec["col"]  
+            val_left = l_row[j] if l_row is not None and j < len(l_row) else ""  
+            val_right, limit_h, limit_l, unit = "", "", "", rec["unit"]  
+            tn, pn = norm_name(rec["test_name"]), norm_name(rec["pin_name"])  
+            matched_rec = None  
+              
+            if not is_single:  
+                if (tn, pn) in self.right_data["map_exact"]: matched_rec = self.right_data["map_exact"][(tn, pn)]  
+                else:  
+                    num = extract_num(pn)  
+                    if num and (tn, num) in self.right_data["map_num"]: matched_rec = self.right_data["map_num"][(tn, num)]  
+                    elif tn in self.right_data["map_test"] and self.right_data["map_test"][tn]:  
+                        count = left_test_count.get(tn, 0)  
+                        if count < len(self.right_data["map_test"][tn]): matched_rec = self.right_data["map_test"][tn][count]  
+              
+            left_test_count[tn] = left_test_count.get(tn, 0) + 1  
+              
+            if matched_rec and r_row is not None:  
+                r_col = matched_rec["col"]  
+                if r_col < len(r_row):  
+                    val_right = r_row[r_col]  
+                    limit_h, limit_l = matched_rec["limit_h"], matched_rec["limit_l"]  
+                    if matched_rec["unit"]: unit = matched_rec["unit"]  
+                    if rec["unit"] and matched_rec["unit"] and rec["unit"] != matched_rec["unit"]:  
+                        val_right = convert_value(val_right, matched_rec["unit"], rec["unit"])  
+            else: limit_h, limit_l = rec["limit_h"], rec["limit_l"]  
+              
+            val_left_fmt = safe_float(val_left)  
+            val_right_fmt = safe_float(val_right)  
+            limit_h_fmt, limit_l_fmt = safe_float(limit_h), safe_float(limit_l)  
+              
+            mean_str = min_str = max_str = std_str = cp_str = cpk_str = "-"  
+            mean_val, min_val, max_val, std_val, cp_val, cpk_val = self.stats_cache.get((tn, pn), (None,)*6)  
+              
+            if self.opt_stats.get():  
+                mean_str = f"{mean_val:.4g}" if isinstance(mean_val, (int, float)) else "-"  
+                min_str = f"{min_val:.4g}" if isinstance(min_val, (int, float)) else "-"  
+                max_str = f"{max_val:.4g}" if isinstance(max_val, (int, float)) else "-"  
+                std_str = f"{std_val:.4g}" if isinstance(std_val, (int, float)) else "-"  
+            if self.opt_cp_cpk.get():  
+                cp_str = f"{cp_val:.2f}" if isinstance(cp_val, (int, float)) and cp_val != float('inf') else "-"  
+                cpk_str = f"{cpk_val:.2f}" if isinstance(cpk_val, (int, float)) and cpk_val != float('inf') else "-"  
+  
+            formula_str = ""  
+            tags = ['evenrow' if i % 2 == 0 else 'oddrow']  
+              
+            if self.opt_stats.get() and isinstance(val_left_fmt, (int, float)) and isinstance(mean_val, (int, float)) and isinstance(std_val, (int, float)) and std_val > 0:  
+                if abs(val_left_fmt - mean_val) > 3 * std_val:  
+                    tags.append('sigma_3')  
+              
+            if not is_single:  
+                if not matched_rec:  
+                    tags.append('missing_match'); formula_str = "Missing"  
+                elif isinstance(val_left_fmt, (int, float)) and isinstance(val_right_fmt, (int, float)) and isinstance(limit_h_fmt, (int, float)) and isinstance(limit_l_fmt, (int, float)):  
+                    denom = limit_h_fmt - limit_l_fmt  
+                    if denom != 0:  
+                        corr_val = (val_left_fmt - val_right_fmt) / denom  
+                        formula_str = f"{corr_val * 100:+.2f}%"  
+                        if abs(corr_val) > 0.1: tags.append('corr_red')  
+                        elif abs(corr_val) > 0.05: tags.append('corr_yellow')  
+              
+            pearson_str = ""  
+            if not is_single and self.opt_pearson.get():  
+                p_val = self.global_pearson_cache.get((tn, pn))  
+                if isinstance(p_val, float): pearson_str = f"{p_val:.3f}"  
+                else: pearson_str = "-"  
+              
+            self.tree.insert("", tk.END, values=(  
+                rec["test_no"], rec["test_name"], rec["pin_name"], limit_h_fmt, limit_l_fmt, unit,   
+                val_left_fmt, val_right_fmt, formula_str, pearson_str,  
+                mean_str, min_str, max_str, std_str, cp_str, cpk_str  
+            ), tags=tuple(tags))  
+  
+    def open_chart_window(self):  
+        if not self.left_data:   
+            messagebox.showwarning("提示", "请先导入并解析数据！", parent=self.root)  
+            return  
+        try:  
+            if self.chart_win and self.chart_win.winfo_exists():   
+                self.chart_win.deiconify()  
+                self.chart_win.lift()  
+                self.chart_win.focus_force()  
+                self.chart_win.update_charts()  
+            else:   
+                self.chart_win = DashboardWindow(self.root, self)  
+                self.chart_win.focus_force()  
+        except Exception as e:  
+            self.log(f"打开看板错误: {repr(e)}")  
+            messagebox.showerror("错误", f"打开看板时出错:\n{str(e)}", parent=self.root)  
+  
+    def run_save_thread(self):  
+        if not self.left_data: return  
+        default_name = f"Chroma_Report_{self.start_no}-{self.end_no}.xlsx"  
+        out_path = filedialog.asksaveasfilename(title="另存为 Excel", defaultextension=".xlsx", filetypes=[("Excel 文件", "*.xlsx")], initialfile=default_name)  
+        if not out_path: return  
+        self.btn_chart.configure(state=tk.DISABLED); self.btn_save.configure(state=tk.DISABLED)  
+        threading.Thread(target=self.do_save, args=(out_path,), daemon=True).start()  
+  
+    def do_save(self, out_path):  
+        try:  
+            self.log("正在生成带统计、格式和条件格式的 Excel ...")  
+            wb = Workbook(); wb.remove(wb.active)  
+            is_single = self.is_single_mode  
+              
+            measure_name = "Measure" if is_single else (self.machine_left_var.get() or "机台A")  
+              
+            headers = ["Test No", "Test Name", "Pin Name", "Limit H", "Limit L", "Unit", measure_name]  
+            if not is_single:  
+                headers.extend([self.machine_right_var.get(), "delta mean"])  
+                if self.opt_pearson.get(): headers.append("Pearson")  
+              
+            if self.opt_stats.get(): headers.extend(["Mean", "Min", "Max", "Std.V"])  
+            if self.opt_cp_cpk.get(): headers.extend(["Cp", "Cpk"])  
+              
+            header_fill = PatternFill("solid", fgColor="D9E1F2")  
+            font_style = Font(name="等线", size=11)  
+            font_header = Font(name="等线", size=11, bold=True)  
+            border_style = Border(left=Side(style='thin'), right=Side(style='thin'), top=Side(style='thin'), bottom=Side(style='thin'))  
+            align_center = Alignment(horizontal="center", vertical="center")  
+            fill_red = PatternFill(start_color='FFC7CE', end_color='FFC7CE', fill_type='solid')  
+            fill_yellow = PatternFill(start_color='FFEB9C', end_color='FFEB9C', fill_type='solid')  
+            fill_missing = PatternFill(start_color='FF9999', end_color='FF9999', fill_type='solid')  
+            fill_sigma3 = PatternFill(start_color='FFD2D2', end_color='FFD2D2', fill_type='solid')  
+  
+            l_records = self.left_data["records"]  
+            l_sn_map = self.left_data["sn_map"]  
+              
+            for chip_no in range(self.start_no, self.end_no + 1):  
+                l_rows = l_sn_map.get(chip_no, [])  
+                if not l_rows and not is_single: pass  
+                      
+                ws = wb.create_sheet(title=str(chip_no))  
+                ws.append(headers)  
+                for c in ws[1]: c.font = font_header; c.fill = header_fill; c.border = border_style; c.alignment = align_center  
+  
+                l_row = l_rows[0] if l_rows else None  
+                r_rows = self.right_data["sn_map"].get(chip_no, []) if not is_single and self.right_data else []  
+                r_row = r_rows[0] if r_rows else None  
+                  
+                left_test_count = {}  
+  
+                for i, rec in enumerate(l_records):  
+                    r_idx = i + 2; j = rec["col"]  
+                    val_left = l_row[j] if l_row is not None and j < len(l_row) else ""  
+                    val_right, limit_h, limit_l, unit = "", "", "", rec["unit"]  
+                    tn, pn = norm_name(rec["test_name"]), norm_name(rec["pin_name"])  
+                    matched_rec = None  
+                      
+                    if not is_single:  
+                        if (tn, pn) in self.right_data["map_exact"]: matched_rec = self.right_data["map_exact"][(tn, pn)]  
+                        else:  
+                            num = extract_num(pn)  
+                            if num and (tn, num) in self.right_data["map_num"]: matched_rec = self.right_data["map_num"][(tn, num)]  
+                            elif tn in self.right_data["map_test"] and self.right_data["map_test"][tn]:  
+                                count = left_test_count.get(tn, 0)  
+                                if count < len(self.right_data["map_test"][tn]): matched_rec = self.right_data["map_test"][tn][count]  
+                      
+                    left_test_count[tn] = left_test_count.get(tn, 0) + 1  
+                      
+                    if matched_rec and r_row is not None:  
+                        r_col = matched_rec["col"]  
+                        if r_col < len(r_row):  
+                            val_right = r_row[r_col]; limit_h, limit_l = matched_rec["limit_h"], matched_rec["limit_l"]  
+                            if matched_rec["unit"]: unit = matched_rec["unit"]  
+                            if rec["unit"] and matched_rec["unit"] and rec["unit"] != matched_rec["unit"]:  
+                                val_right = convert_value(val_right, matched_rec["unit"], rec["unit"])  
+                    else: limit_h, limit_l = rec["limit_h"], rec["limit_l"]  
+                      
+                    val_left_fmt = safe_float(val_left); val_right_fmt = safe_float(val_right)  
+                    limit_h_fmt = safe_float(limit_h); limit_l_fmt = safe_float(limit_l)  
+                      
+                    mean_val, min_val, max_val, std_val, cp_val, cpk_val = self.stats_cache.get((tn, pn), (None,)*6)  
+                      
+                    ws.cell(row=r_idx, column=1, value=rec["test_no"])  
+                    ws.cell(row=r_idx, column=2, value=rec["test_name"])  
+                    ws.cell(row=r_idx, column=3, value=rec["pin_name"])  
+                    ws.cell(row=r_idx, column=4, value=limit_h_fmt)  
+                    ws.cell(row=r_idx, column=5, value=limit_l_fmt)  
+                    ws.cell(row=r_idx, column=6, value=unit)  
+                    ws.cell(row=r_idx, column=7, value=val_left_fmt)  
+                      
+                    col_offset = 8  
+                    if not is_single:  
+                        ws.cell(row=r_idx, column=col_offset, value=val_right_fmt)  
+                        if isinstance(val_left_fmt, (int, float)) and isinstance(val_right_fmt, (int, float)) and isinstance(limit_h_fmt, (int, float)) and isinstance(limit_l_fmt, (int, float)):  
+                            denom = limit_h_fmt - limit_l_fmt  
+                            if denom != 0:  
+                                corr = (val_left_fmt - val_right_fmt) / denom  
+                                ws.cell(row=r_idx, column=col_offset+1, value=f"{corr*100:+.2f}%")  
+                        if self.opt_pearson.get():   
+                            p_val = self.global_pearson_cache.get((tn, pn))  
+                            ws.cell(row=r_idx, column=col_offset+2, value=p_val if isinstance(p_val, float) else "")  
+                            col_offset += 3  
+                        else:  
+                            col_offset += 2  
+                      
+                    if self.opt_stats.get():  
+                        ws.cell(row=r_idx, column=col_offset, value=mean_val if isinstance(mean_val, (int, float)) else "")  
+                        ws.cell(row=r_idx, column=col_offset+1, value=min_val if isinstance(min_val, (int, float)) else "")  
+                        ws.cell(row=r_idx, column=col_offset+2, value=max_val if isinstance(max_val, (int, float)) else "")  
+                        ws.cell(row=r_idx, column=col_offset+3, value=std_val if isinstance(std_val, (int, float)) else "")  
+                        col_offset += 4  
+                          
+                    if self.opt_cp_cpk.get():  
+                        ws.cell(row=r_idx, column=col_offset, value=cp_val if isinstance(cp_val, (int, float)) and cp_val != float('inf') else "")  
+                        ws.cell(row=r_idx, column=col_offset+1, value=cpk_val if isinstance(cpk_val, (int, float)) and cpk_val != float('inf') else "")  
+                        col_offset += 2  
+                      
+                    for c_idx in range(1, len(headers) + 1):  
+                        c = ws.cell(row=r_idx, column=c_idx)  
+                        c.font = font_style; c.border = border_style; c.alignment = align_center  
+                          
+                    if not is_single and not matched_rec:  
+                        for c_idx in range(1, len(headers) + 1): ws.cell(row=r_idx, column=c_idx).fill = fill_missing  
+                    elif self.opt_stats.get() and isinstance(val_left_fmt, (int, float)) and isinstance(mean_val, (int, float)) and isinstance(std_val, (int, float)) and std_val > 0:  
+                        if abs(val_left_fmt - mean_val) > 3 * std_val:  
+                            ws.cell(row=r_idx, column=7).fill = fill_sigma3  
+  
+                max_r = len(l_records) + 1  
+                if not is_single and max_r >= 2:  
+                    rng = f"I2:I{max_r}"  
+                    ws.conditional_formatting.add(rng, FormulaRule(formula=['ABS(LEFT(I2, LEN(I2)-1)*1)>10'], fill=fill_red))  
+                    ws.conditional_formatting.add(rng, FormulaRule(formula=['AND(ABS(LEFT(I2, LEN(I2)-1)*1)>5, ABS(LEFT(I2, LEN(I2)-1)*1)<=10)'], fill=fill_yellow))  
+  
+                ws.freeze_panes = "A2"; ws.auto_filter.ref = ws.dimensions  
+                for col_letter in ws.column_dimensions: ws.column_dimensions[col_letter].width = 12  
+  
+            wb.save(out_path)  
+            self.log(f"导出成功：{out_path}")  
+            self.root.after(0, lambda: messagebox.showinfo("完成", f"已成功导出：\n{out_path}", parent=self.root))  
+        except Exception as e:  
+            self.log(f"导出错误：{repr(e)}")  
+            self.root.after(0, lambda: messagebox.showerror("错误", str(e), parent=self.root))  
+        finally:  
+            self.root.after(0, lambda: self.btn_parse.configure(state=tk.NORMAL))  
+            if self.left_data is not None:  
+                self.root.after(0, lambda: self.btn_chart.configure(state=tk.NORMAL))  
+                self.root.after(0, lambda: self.btn_save.configure(state=tk.NORMAL))  
+  
+if __name__ == "__main__":  
+    root = tk.Tk()  
+    app = ATECorrelationApp(root)  
+    root.mainloop()  
